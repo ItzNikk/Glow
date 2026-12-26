@@ -1,0 +1,1566 @@
+import SwiftUI
+import AVKit
+import UIKit
+
+struct VideoPlayerView: View {
+    @EnvironmentObject private var store: LocalStore
+    @EnvironmentObject private var player: GlowPlayerManager
+    @EnvironmentObject private var neuro: GlowNeuroEngine
+    @EnvironmentObject private var downloads: DownloadManager
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var togglePiP: Bool = false
+    @State private var showComments: Bool = false
+    @State private var showQualityPicker: Bool = false
+    @State private var showDescription: Bool = false
+    @State private var showSummary: Bool = false
+    @State private var isScrubbing: Bool = false
+    @State private var scrubValue: Double = 0
+    @State private var fillMode: Bool = false
+
+    // Phase 3 overlay controls & gestures
+    @State private var controlsVisible: Bool = true
+    @State private var hideControlsTask: Task<Void, Never>?
+    @State private var seekFeedback: String?
+    @State private var seekFeedbackTask: Task<Void, Never>?
+    @State private var isHolding2x: Bool = false
+    @State private var speedBeforeHold: Double = 1.0
+    @State private var isFullscreen: Bool = false
+    @State private var dragOffsetY: CGFloat = 0
+    @State private var isScreenLocked: Bool = false
+    @State private var showUnlockChip: Bool = false
+
+    private var video: VideoItem? { player.currentVideo }
+
+    var body: some View {
+        NavigationStack {
+            GeometryReader { geo in
+                let isLandscape = geo.size.width > geo.size.height
+                let showFull = isFullscreen || isLandscape
+
+                VStack(spacing: 0) {
+                    videoViewport(isFull: showFull, containerSize: geo.size)
+
+                    if let resumeSecs = player.resumePromptSeconds, !showFull {
+                        HStack(spacing: 10) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                            Text("Resume from \(GlowFormat.duration(resumeSecs))?")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                            Spacer()
+                            Button("Resume") {
+                                player.acceptResumePrompt()
+                            }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.white, in: Capsule())
+                            .buttonStyle(.plain)
+
+                            Button {
+                                player.dismissResumePrompt()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white.opacity(0.8))
+                                    .frame(width: 26, height: 26)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss resume prompt")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.88))
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    if !showFull {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                if let video {
+                                    // Exact Phase 3 order: title → views & date → channel row → action pills → comments preview → Up Next
+                                    titleAndMeta(video)
+                                    channelRow(video)
+                                    actionBar(video)
+
+                                    if let toast = player.activeSponsorToast {
+                                        Text(toast)
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .glowGlassCapsule()
+                                    }
+
+                                    if !player.chapters.isEmpty {
+                                        chaptersStrip
+                                    }
+
+                                    commentsPreviewCard
+
+                                    if !player.relatedVideos.isEmpty {
+                                        relatedSection
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.top, 12)
+                            .padding(.bottom, 32)
+                        }
+                    }
+                }
+                .offset(y: max(0, dragOffsetY))
+                .animation(.interactiveSpring(), value: dragOffsetY)
+                .background(showFull ? Color.black : Color(.systemBackground))
+                .statusBarHidden(showFull)
+            }
+            .toolbar(.hidden, for: .navigationBar)
+            .sheet(isPresented: $showComments) {
+                commentsSheet
+                    .presentationDetents([.medium, .large])
+            }
+            .sheet(isPresented: $showDescription) {
+                descriptionSheet
+                    .presentationDetents([.medium, .large])
+            }
+            .sheet(isPresented: $showQualityPicker) {
+                VideoSettingsSheet(
+                    fillMode: $fillMode,
+                    isScreenLocked: $isScreenLocked
+                )
+                .environmentObject(player)
+                .environmentObject(store)
+                .presentationDetents([.height(352), .medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(Color(.secondarySystemBackground))
+            }
+            .sheet(isPresented: $showSummary) {
+                if let video {
+                    VideoSummarySheet(
+                        video: video,
+                        descriptionText: player.currentResolution?.descriptionText ?? video.descriptionSnippet,
+                        chapters: player.chapters,
+                        topComments: Array(player.comments.prefix(8))
+                    )
+                    .environmentObject(player)
+                    .environmentObject(store)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackground(Color(.systemBackground))
+                }
+            }
+            .onAppear {
+                scheduleAutoHide()
+                Task { await player.loadCommentsIfNeeded() }
+            }
+            .onDisappear {
+                hideControlsTask?.cancel()
+                seekFeedbackTask?.cancel()
+                if isFullscreen {
+                    setOrientation(.portrait)
+                }
+            }
+            .onChange(of: player.isPlaying) { _, playing in
+                if playing {
+                    scheduleAutoHide()
+                } else {
+                    hideControlsTask?.cancel()
+                    withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
+                }
+            }
+        }
+    }
+
+    // MARK: - Video Viewport with Overlay Controls, Gestures & Thin Red Timeline
+
+    private func videoViewport(isFull: Bool, containerSize: CGSize) -> some View {
+        let content = ZStack {
+            Color.black
+
+            // Single kept-alive AVPlayerLayer surface
+            VideoSurfaceView(
+                player: player.player,
+                togglePiPTrigger: $togglePiP,
+                videoGravity: fillMode ? .resizeAspectFill : .resizeAspect,
+                autoPiPEnabled: store.settings.autoPiPEnabled,
+                onRestoreFromPiP: {
+                    player.isVideoSheetPresented = true
+                }
+            )
+
+            // Split gesture layer: single tap toggles controls, double tap seeks -10/+10, hold plays 2x
+            HStack(spacing: 0) {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        player.skipBy(-10)
+                        showSeekFeedback("-10s")
+                    }
+                    .onTapGesture(count: 1) {
+                        toggleControls()
+                    }
+                    .onLongPressGesture(
+                        minimumDuration: 0.35,
+                        maximumDistance: 40,
+                        pressing: { handleHold2x(pressing: $0) },
+                        perform: {}
+                    )
+
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        player.skipBy(10)
+                        showSeekFeedback("+10s")
+                    }
+                    .onTapGesture(count: 1) {
+                        toggleControls()
+                    }
+                    .onLongPressGesture(
+                        minimumDuration: 0.35,
+                        maximumDistance: 40,
+                        pressing: { handleHold2x(pressing: $0) },
+                        perform: {}
+                    )
+            }
+
+            // Hold-for-2x badge
+            if isHolding2x {
+                HStack(spacing: 5) {
+                    Text("2x")
+                        .font(.caption.weight(.bold))
+                    Image(systemName: "forward.fill")
+                        .font(.caption2)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.68), in: Capsule())
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .padding(.top, isFull ? 20 : 12)
+                .allowsHitTesting(false)
+            }
+
+            // Double-tap seek feedback
+            if let seekFeedback {
+                Text(seekFeedback)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.68), in: Capsule())
+                    .allowsHitTesting(false)
+            }
+
+            // Loading / Error states
+            if player.isLoading {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(1.3)
+                    .allowsHitTesting(false)
+            } else if let error = player.errorMessage {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title)
+                        .foregroundStyle(.yellow)
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                }
+            }
+
+            // Auto-hiding overlay controls
+            if isScreenLocked {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showUnlockChip.toggle()
+                        }
+                    }
+                if showUnlockChip {
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            isScreenLocked = false
+                            showUnlockChip = false
+                            controlsVisible = true
+                        }
+                        scheduleAutoHide()
+                    } label: {
+                        Label("Tap to unlock", systemImage: "lock.open.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(Color.black.opacity(0.75), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else if controlsVisible {
+                overlayControls(isFull: isFull)
+                    .transition(.opacity)
+            }
+
+            // SponsorBlock manual skip button (when category action = Skip Button)
+            if let skipSeg = player.activeSkipButtonSegment {
+                Button {
+                    player.seek(to: skipSeg.endSeconds + 0.1)
+                    player.activeSkipButtonSegment = nil
+                } label: {
+                    Label("Skip \(skipSeg.label)", systemImage: "forward.end.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                }
+                .glowGlassProminentButtonStyle()
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .padding(.trailing, 12)
+                .padding(.bottom, 34)
+            }
+
+            // Thin red timeline with SponsorBlock colors & chapter breaks pinned to bottom edge
+            thinRedTimeline
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        }
+        .gesture(
+            DragGesture(minimumDistance: 24)
+                .onChanged { value in
+                    guard !isFull, !isScreenLocked else { return }
+                    let isEdgeBack = value.startLocation.x < 34 && value.translation.width > 0 && abs(value.translation.width) > abs(value.translation.height)
+                    let isSwipeDown = value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width)
+                    if isSwipeDown {
+                        dragOffsetY = value.translation.height
+                    } else if isEdgeBack {
+                        dragOffsetY = value.translation.width * 0.65
+                    }
+                }
+                .onEnded { value in
+                    guard !isFull, !isScreenLocked else { return }
+                    let edgeBackDone = value.startLocation.x < 34 && value.translation.width > 80
+                    if value.translation.height > 110 || edgeBackDone {
+                        // Dismiss into floating mini player while keeping AVPlayer alive.
+                        dismiss()
+                    }
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        dragOffsetY = 0
+                    }
+                }
+        )
+
+        if isFull {
+            return AnyView(content.frame(width: containerSize.width, height: containerSize.height))
+        } else {
+            return AnyView(content.aspectRatio(16.0 / 9.0, contentMode: .fit))
+        }
+    }
+
+    private func overlayControls(isFull: Bool) -> some View {
+        ZStack {
+            Color.black.opacity(0.32)
+                .allowsHitTesting(false)
+
+            VStack {
+                // Top bar: minimize, AirPlay, PiP, quality/settings
+                HStack(spacing: 14) {
+                    Button {
+                        if isFull {
+                            isFullscreen = false
+                            setOrientation(.portrait)
+                        } else {
+                            dismiss()
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.body.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                    }
+                    .accessibilityLabel("Minimize player")
+
+                    Spacer()
+
+                    AirPlayButton(tintColor: .white)
+                        .frame(width: 28, height: 28)
+
+                    Button {
+                        togglePiP = true
+                        scheduleAutoHide()
+                    } label: {
+                        Image(systemName: "pip.enter")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                    }
+                    .accessibilityLabel("Picture in Picture")
+
+                    Button {
+                        showQualityPicker = true
+                        hideControlsTask?.cancel()
+                    } label: {
+                        Image(systemName: "gearshape.fill")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                    }
+                    .accessibilityLabel("Quality and playback settings")
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, isFull ? 16 : 8)
+
+                Spacer()
+
+                // Center transport controls
+                HStack(spacing: 38) {
+                    Button {
+                        player.skipBy(-10)
+                        showSeekFeedback("-10s")
+                        scheduleAutoHide()
+                    } label: {
+                        Image(systemName: "gobackward.10")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(Color.black.opacity(0.45), in: Circle())
+                    }
+
+                    Button {
+                        player.togglePlayPause()
+                        scheduleAutoHide()
+                    } label: {
+                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.title.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 58, height: 58)
+                            .background(Color.black.opacity(0.55), in: Circle())
+                    }
+
+                    Button {
+                        player.skipBy(10)
+                        showSeekFeedback("+10s")
+                        scheduleAutoHide()
+                    } label: {
+                        Image(systemName: "goforward.10")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(Color.black.opacity(0.45), in: Circle())
+                    }
+                }
+
+                Spacer()
+
+                // Bottom row: time + quality badge + fullscreen toggle
+                HStack(spacing: 8) {
+                    Text("\(GlowFormat.duration(isScrubbing ? scrubValue : player.currentTime)) / \(GlowFormat.duration(player.duration))")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.white)
+
+                    Spacer()
+
+                    Button {
+                        showQualityPicker = true
+                        hideControlsTask?.cancel()
+                    } label: {
+                        Text(player.currentQualityBadge)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.5), in: Capsule())
+                    }
+
+                    Button {
+                        isFullscreen.toggle()
+                        setOrientation(isFullscreen ? .landscapeRight : .portrait)
+                        scheduleAutoHide()
+                    } label: {
+                        Image(systemName: isFull ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                    }
+                    .accessibilityLabel(isFull ? "Exit fullscreen" : "Enter fullscreen")
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 16)
+            }
+        }
+    }
+
+    private var thinRedTimeline: some View {
+        let total = max(1.0, player.duration)
+        let current = isScrubbing ? scrubValue : player.currentTime
+        let progress = max(0.0, min(1.0, current / total))
+
+        return GeometryReader { geo in
+            let width = max(1, geo.size.width)
+            ZStack(alignment: .leading) {
+                // Track
+                Rectangle()
+                    .fill(Color.white.opacity(0.32))
+                    .frame(height: isScrubbing ? 5 : 3)
+
+                // Red progress bar
+                Rectangle()
+                    .fill(Color.red)
+                    .frame(width: width * progress, height: isScrubbing ? 5 : 3)
+
+                // SponsorBlock segments
+                if !player.sponsorSegments.isEmpty && player.duration > 0 {
+                    ForEach(player.sponsorSegments) { seg in
+                        let startFrac = max(0, min(1, seg.startSeconds / total))
+                        let endFrac = max(startFrac, min(1, seg.endSeconds / total))
+                        Rectangle()
+                            .fill(GlowPalette.sponsorColor(for: seg.category))
+                            .frame(width: max(3, width * (endFrac - startFrac)), height: isScrubbing ? 5 : 3)
+                            .offset(x: width * startFrac)
+                    }
+                }
+
+                // Chapter break ticks
+                if !player.chapters.isEmpty && player.duration > 0 {
+                    ForEach(player.chapters) { chapter in
+                        if chapter.startSeconds > 1 {
+                            let frac = max(0, min(1, chapter.startSeconds / total))
+                            Rectangle()
+                                .fill(Color.black.opacity(0.85))
+                                .frame(width: 2, height: isScrubbing ? 7 : 5)
+                                .offset(x: width * frac)
+                        }
+                    }
+                }
+
+                // Scrub thumb
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: controlsVisible || isScrubbing ? 13 : 0, height: controlsVisible || isScrubbing ? 13 : 0)
+                    .offset(x: max(0, min(width - 13, (width * progress) - 6.5)))
+            }
+            .frame(maxHeight: .infinity, alignment: .bottom)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        isScrubbing = true
+                        hideControlsTask?.cancel()
+                        let frac = max(0, min(1, value.location.x / width))
+                        scrubValue = frac * total
+                    }
+                    .onEnded { value in
+                        let frac = max(0, min(1, value.location.x / width))
+                        player.seek(to: frac * total)
+                        isScrubbing = false
+                        scheduleAutoHide()
+                    }
+            )
+        }
+        .frame(height: 18)
+    }
+
+    // MARK: - Below-Video Sections (YouTube order)
+
+    private func titleAndMeta(_ video: VideoItem) -> some View {
+        Button {
+            showDescription = true
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(video.title)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 6) {
+                    if let votes = player.voteCounts {
+                        Text("\(GlowFormat.compactCount(votes.viewCount)) views")
+                    } else if !video.viewCountText.isEmpty {
+                        Text(video.viewCountText)
+                    }
+                    if !video.publishedText.isEmpty {
+                        Text("• \(video.publishedText)")
+                    }
+                    Text("...more")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.primary)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func channelRow(_ video: VideoItem) -> some View {
+        let resolvedName = store.resolvedChannelName(channelId: video.channelId, current: video.channelName)
+        let resolvedAvatar = store.resolvedChannelAvatar(channelId: video.channelId, current: video.channelAvatarURL)
+        return HStack(spacing: 10) {
+            ChannelAvatarView(
+                channelId: video.channelId,
+                channelName: resolvedName,
+                avatarURL: resolvedAvatar,
+                size: 36
+            )
+
+            Text(resolvedName)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+
+            Spacer()
+
+            if !video.channelId.isEmpty {
+                Button {
+                    store.toggleSubscription(
+                        ChannelInfo(
+                            id: video.channelId,
+                            name: resolvedName,
+                            handle: "",
+                            avatarURL: resolvedAvatar,
+                            bannerURL: "",
+                            subscriberCountText: "",
+                            descriptionText: ""
+                        )
+                    )
+                } label: {
+                    Text(store.isSubscribed(video.channelId) ? "Subscribed" : "Subscribe")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                }
+                .glowGlassProminentButtonStyle()
+            }
+        }
+    }
+
+    private func actionBar(_ video: VideoItem) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            GlowGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        store.toggleFavorite(video)
+                        neuro.recordLike(video: video)
+                    } label: {
+                        Label(
+                            player.voteCounts.map { GlowFormat.compactCount($0.likes) } ?? (store.isFavorite(video.id) ? "Liked" : "Like"),
+                            systemImage: store.isFavorite(video.id) ? "hand.thumbsup.fill" : "hand.thumbsup"
+                        )
+                        .font(.caption.weight(.semibold))
+                    }
+                    .glowGlassButtonStyle()
+
+                    if let votes = player.voteCounts, store.settings.returnYouTubeDislikeEnabled {
+                        Label(GlowFormat.compactCount(votes.dislikes), systemImage: "hand.thumbsdown")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .glowGlassCapsule()
+                    }
+
+                    Button {
+                        showSummary = true
+                        Task { await player.loadCommentsIfNeeded() }
+                    } label: {
+                        Label("Summarize", systemImage: "sparkles")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .glowGlassButtonStyle()
+
+                    if player.availableAudioTracks.count > 1 {
+                        Menu {
+                            ForEach(player.availableAudioTracks) { track in
+                                Button {
+                                    player.selectAudioTrack(id: track.id)
+                                } label: {
+                                    HStack {
+                                        Text(track.displayName)
+                                        if track.isSelected {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(player.activeAudioTrackName, systemImage: "waveform")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .glowGlassButtonStyle()
+                    }
+
+                    Button {
+                        player.isVideoSheetPresented = false
+                        player.isAudioMode = true
+                        player.isMusicSheetPresented = true
+                        Task { await player.fetchLyricsForCurrent() }
+                    } label: {
+                        Label("Listen", systemImage: "headphones")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .glowGlassButtonStyle()
+
+                    Button {
+                        Task { await downloads.download(video: video, audioOnly: false) }
+                    } label: {
+                        Label(
+                            downloads.activeDownloads.contains(video.id) ? "Saving…" : (store.download(for: video.id) != nil ? "Saved" : "Save"),
+                            systemImage: store.download(for: video.id) != nil ? "checkmark.circle.fill" : "arrow.down.circle"
+                        )
+                        .font(.caption.weight(.semibold))
+                    }
+                    .glowGlassButtonStyle()
+                }
+            }
+        }
+    }
+
+    private var commentsPreviewCard: some View {
+        Button {
+            showComments = true
+            Task { await player.loadCommentsIfNeeded() }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Comments")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                    if !player.comments.isEmpty {
+                        Text("\(player.comments.count)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+
+                if let first = player.comments.first {
+                    Text("\(first.author): \(first.text)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                } else if player.isLoadingComments {
+                    Text("Loading top comment…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Tap to read comments")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var chaptersStrip: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Chapters")
+                .font(.subheadline.bold())
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(player.chapters) { chapter in
+                        Button {
+                            player.seek(to: chapter.startSeconds)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(chapter.title)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                Text(GlowFormat.duration(chapter.startSeconds))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private var relatedSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Up Next")
+                .font(.subheadline.bold())
+            ForEach(player.relatedVideos.prefix(20)) { rel in
+                CompactVideoRow(video: rel)
+            }
+        }
+    }
+
+    // MARK: - Sheets
+
+    private var descriptionSheet: some View {
+        NavigationStack {
+            ScrollView {
+                Text(player.currentResolution?.descriptionText ?? video?.descriptionSnippet ?? "No description available.")
+                    .font(.subheadline)
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .navigationTitle("Description")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private var commentsSheet: some View {
+        NavigationStack {
+            Group {
+                if player.isLoadingComments {
+                    ProgressView("Loading comments…")
+                } else if player.comments.isEmpty {
+                    ContentUnavailableView("No Comments", systemImage: "bubble.right")
+                } else {
+                    List(player.comments) { comment in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(comment.author)
+                                    .font(.caption.weight(.semibold))
+                                Spacer()
+                                Text(comment.publishedText)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(comment.text)
+                                .font(.subheadline)
+                            if !comment.likeCountText.isEmpty {
+                                Label(comment.likeCountText, systemImage: "hand.thumbsup")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle("Comments")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    // MARK: - Gesture & Control Helpers
+
+    private func toggleControls() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            controlsVisible.toggle()
+        }
+        if controlsVisible {
+            scheduleAutoHide()
+        } else {
+            hideControlsTask?.cancel()
+        }
+    }
+
+    private func scheduleAutoHide() {
+        hideControlsTask?.cancel()
+        guard player.isPlaying else { return }
+        hideControlsTask = Task {
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled, player.isPlaying, !isScrubbing else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                controlsVisible = false
+            }
+        }
+    }
+
+    private func showSeekFeedback(_ text: String) {
+        seekFeedbackTask?.cancel()
+        seekFeedback = text
+        seekFeedbackTask = Task {
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            if !Task.isCancelled {
+                seekFeedback = nil
+            }
+        }
+    }
+
+    private func handleHold2x(pressing: Bool) {
+        if pressing {
+            if !isHolding2x {
+                speedBeforeHold = player.playbackSpeed
+                isHolding2x = true
+                player.setSpeed(2.0)
+            }
+        } else if isHolding2x {
+            isHolding2x = false
+            player.setSpeed(speedBeforeHold)
+        }
+    }
+
+    private func setOrientation(_ mask: UIInterfaceOrientationMask) {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+    }
+}
+
+private struct VideoSummarySheet: View {
+    let video: VideoItem
+    let descriptionText: String
+    let chapters: [ChapterItem]
+    let topComments: [CommentItem]
+
+    @EnvironmentObject private var player: GlowPlayerManager
+    @EnvironmentObject private var store: LocalStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var result: VideoSummaryResult?
+    @State private var messages: [SummaryChatMessage] = []
+    @State private var isLoading = true
+    @State private var question = ""
+    @State private var isAsking = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Solid opaque YouTube Ask-style header (no Liquid Glass)
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(Color.red.opacity(0.14))
+                        .frame(width: 30, height: 30)
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.red)
+                }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Ask")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.primary)
+                    Text(result.map { "\($0.engineName) • \($0.sourceNote)" } ?? "Reading full video context…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 30)
+                        .background(Color(.tertiarySystemBackground), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close chat")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(Color(.secondarySystemBackground))
+
+            Divider()
+
+            // Solid chat transcript
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        if isLoading {
+                            VStack(spacing: 12) {
+                                ProgressView()
+                                    .scaleEffect(1.1)
+                                Text("Reading full transcript, chapters & description…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 48)
+                        } else {
+                            // Video context card
+                            HStack(spacing: 10) {
+                                AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 8, maxPixelSize: 220)
+                                    .frame(width: 72, height: 40)
+                                    .clipped()
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(video.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                    if video.durationSeconds > 0 {
+                                        Text(GlowFormat.duration(video.durationSeconds))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(10)
+                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                            ForEach(messages) { message in
+                                chatBubble(message)
+                                    .id(message.id)
+                            }
+
+                            if isAsking {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .scaleEffect(0.85)
+                                    Text("Thinking…")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .id("typing-indicator")
+                            }
+                        }
+                    }
+                    .padding(14)
+                }
+                .background(Color(.systemBackground))
+                .onChange(of: messages.count) { _, _ in
+                    if let last = messages.last {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: isAsking) { _, asking in
+                    if asking {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("typing-indicator", anchor: .bottom)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            // Suggested prompt chips + solid pinned chat input bar
+            VStack(spacing: 8) {
+                if let suggestions = result?.promptSuggestions, !suggestions.isEmpty, !isLoading {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(suggestions, id: \.self) { prompt in
+                                Button {
+                                    submitQuestion(prompt)
+                                } label: {
+                                    Text(prompt)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(Color(.tertiarySystemBackground), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isAsking)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    TextField("Ask about this video…", text: $question, axis: .vertical)
+                        .lineLimit(1...4)
+                        .font(.subheadline)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .submitLabel(.send)
+                        .onSubmit { submitQuestion() }
+
+                    Button {
+                        submitQuestion()
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(canSend ? Color(.systemBackground) : Color.secondary)
+                            .frame(width: 36, height: 36)
+                            .background(canSend ? Color.primary : Color(.tertiarySystemBackground), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .accessibilityLabel("Send message")
+                }
+                .padding(.horizontal, 14)
+            }
+            .padding(.top, 10)
+            .padding(.bottom, 12)
+            .background(Color(.secondarySystemBackground))
+        }
+        .background(Color(.systemBackground))
+        .task {
+            isLoading = true
+            let summary = await VideoSummarizerService.shared.summarize(
+                video: video,
+                description: descriptionText,
+                chapters: chapters,
+                topComments: topComments,
+                appleAIEnabled: store.settings.appleAIEnabled
+            )
+            result = summary
+
+            var initialText = summary.summaryText
+            if !summary.bulletPoints.isEmpty {
+                initialText += "\n\n" + summary.bulletPoints.map { "• \($0)" }.joined(separator: "\n")
+            }
+            let chips = VideoSummarizerService.extractTimestamps(from: initialText)
+            messages = [
+                SummaryChatMessage(isUser: false, text: initialText, timestamps: chips)
+            ]
+            isLoading = false
+        }
+    }
+
+    private var canSend: Bool {
+        !isLoading && !isAsking && !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    @ViewBuilder
+    private func chatBubble(_ message: SummaryChatMessage) -> some View {
+        HStack {
+            if message.isUser { Spacer(minLength: 44) }
+
+            VStack(alignment: .leading, spacing: 8) {
+                if !message.isUser {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.red)
+                        Text("Glow AI")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                TimestampedMessageText(
+                    text: message.text,
+                    isUser: message.isUser
+                ) { seconds in
+                    player.seek(to: seconds)
+                    if !player.isPlaying {
+                        player.player.play()
+                        player.isPlaying = true
+                    }
+                }
+
+                if !message.isUser && !message.timestamps.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(message.timestamps.prefix(10)) { chip in
+                                Button {
+                                    player.seek(to: chip.seconds)
+                                    if !player.isPlaying {
+                                        player.player.play()
+                                        player.isPlaying = true
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "play.fill")
+                                            .font(.system(size: 8))
+                                        Text(chip.label)
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                    }
+                                    .foregroundStyle(.blue)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Color.blue.opacity(0.12), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(
+                message.isUser ? Color.primary : Color(.secondarySystemBackground),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+
+            if !message.isUser { Spacer(minLength: 20) }
+        }
+    }
+
+    private func submitQuestion(_ override: String? = nil) {
+        let q = (override ?? question).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, let ctx = result?.contextText, !isAsking else { return }
+        if override == nil { question = "" }
+
+        let historyTurns = messages.map { (isUser: $0.isUser, text: $0.text) }
+        messages.append(SummaryChatMessage(isUser: true, text: q, timestamps: []))
+        isAsking = true
+
+        Task {
+            let answer = await VideoSummarizerService.shared.ask(
+                question: q,
+                videoTitle: video.title,
+                context: ctx,
+                history: historyTurns,
+                appleAIEnabled: store.settings.appleAIEnabled
+            )
+            let chips = VideoSummarizerService.extractTimestamps(from: answer)
+            messages.append(SummaryChatMessage(isUser: false, text: answer, timestamps: chips))
+            isAsking = false
+        }
+    }
+}
+
+/// Renders assistant text with inline clickable `[M:SS]` / `[H:MM:SS]` timestamp links
+/// that seek the active AVPlayer directly.
+private struct TimestampedMessageText: View {
+    let text: String
+    let isUser: Bool
+    let onSeek: (Double) -> Void
+
+    var body: some View {
+        Text(attributedText)
+            .font(.subheadline)
+            .lineSpacing(3)
+            .foregroundStyle(isUser ? Color(.systemBackground) : Color.primary)
+            .tint(isUser ? Color(.systemBackground) : Color.blue)
+            .environment(\.openURL, OpenURLAction { url in
+                if url.scheme == "glowseek",
+                   let host = url.host,
+                   let secs = Double(host) {
+                    onSeek(secs)
+                    return .handled
+                }
+                return .systemAction
+            })
+    }
+
+    private var attributedText: AttributedString {
+        var result = AttributedString(text)
+        guard !isUser else { return result }
+        let pattern = #"\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return result }
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        for match in matches.reversed() {
+            let label = nsText.substring(with: match.range(at: 1))
+            let secs = GlowFormat.parseDuration(label)
+            guard secs >= 0,
+                  let swiftRange = Range(match.range, in: text),
+                  let attrRange = Range(swiftRange, in: result),
+                  let url = URL(string: "glowseek://\(secs)") else { continue }
+            result[attrRange].link = url
+            result[attrRange].foregroundColor = .blue
+            result[attrRange].font = .subheadline.weight(.semibold).monospacedDigit()
+        }
+        return result
+    }
+}
+
+/// Clean YouTube-inspired in-video settings menu matching the compact 6-row design:
+/// Quality • Playback speed • Captions • Audio Track • Lock screen • More
+private struct VideoSettingsSheet: View {
+    @Binding var fillMode: Bool
+    @Binding var isScreenLocked: Bool
+
+    @EnvironmentObject private var player: GlowPlayerManager
+    @EnvironmentObject private var store: LocalStore
+    @Environment(\.dismiss) private var dismiss
+
+    private enum Subpage: String {
+        case main, quality, speed, captions, audio, more
+    }
+
+    @State private var subpage: Subpage = .main
+
+    private var qualityValueText: String {
+        if player.activeQualityCap == .auto {
+            if let h = player.selectedQuality?.height, h > 0 {
+                return "Auto (\(h)p)"
+            }
+            return "Auto"
+        }
+        return player.activeQualityCap.shortLabel
+    }
+
+    private var speedValueText: String {
+        abs(player.playbackSpeed - 1.0) < 0.01 ? "Normal" : String(format: "%.2gx", player.playbackSpeed)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if subpage != .main {
+                HStack(spacing: 10) {
+                    Button {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                            subpage = .main
+                        }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Back")
+
+                    Text(subpageTitle)
+                        .font(.headline.weight(.bold))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+            }
+
+            ScrollView {
+                VStack(spacing: 2) {
+                    switch subpage {
+                    case .main:
+                        mainRows
+                    case .quality:
+                        qualityRows
+                    case .speed:
+                        speedRows
+                    case .captions:
+                        captionRows
+                    case .audio:
+                        audioRows
+                    case .more:
+                        moreRows
+                    }
+                }
+                .padding(.top, subpage == .main ? 14 : 4)
+                .padding(.bottom, 20)
+            }
+        }
+        .background(Color(.secondarySystemBackground))
+        .animation(.spring(response: 0.26, dampingFraction: 0.88), value: subpage)
+    }
+
+    private var subpageTitle: String {
+        switch subpage {
+        case .main: return ""
+        case .quality: return "Quality"
+        case .speed: return "Playback speed"
+        case .captions: return "Captions"
+        case .audio: return "Audio Track"
+        case .more: return "More"
+        }
+    }
+
+    // MARK: - Main 6-Row Menu
+
+    @ViewBuilder
+    private var mainRows: some View {
+        menuRow(icon: "slider.horizontal.3", title: "Quality", value: qualityValueText, showChevron: true) {
+            subpage = .quality
+        }
+        menuRow(icon: "speedometer", title: "Playback speed", value: speedValueText, showChevron: true) {
+            subpage = .speed
+        }
+        menuRow(icon: "captions.bubble", title: "Captions", value: player.activeCaptionName, showChevron: true) {
+            subpage = .captions
+        }
+        menuRow(icon: "person.wave.2", title: "Audio Track", value: player.activeAudioTrackName, showChevron: true) {
+            subpage = .audio
+        }
+        menuRow(
+            icon: isScreenLocked ? "lock.open" : "lock",
+            title: isScreenLocked ? "Unlock screen" : "Lock screen",
+            value: nil,
+            showChevron: false
+        ) {
+            isScreenLocked.toggle()
+            dismiss()
+        }
+        menuRow(icon: "gearshape", title: "More", value: nil, showChevron: true) {
+            subpage = .more
+        }
+    }
+
+    private func menuRow(
+        icon: String,
+        title: String,
+        value: String?,
+        showChevron: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 16) {
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .regular))
+                    .foregroundStyle(.primary)
+                    .frame(width: 26, alignment: .center)
+
+                Text(title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 10)
+
+                if let value {
+                    Text(value)
+                        .font(.system(size: 15))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                if showChevron {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 20)
+            .frame(height: 50)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Subpages
+
+    @ViewBuilder
+    private var qualityRows: some View {
+        ForEach(VideoQualityCap.allCases) { cap in
+            checkRow(title: cap.displayName, selected: player.activeQualityCap == cap) {
+                player.setQualityCap(cap)
+                dismiss()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var speedRows: some View {
+        ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0], id: \.self) { speed in
+            let label = abs(speed - 1.0) < 0.01 ? "Normal" : String(format: "%.2gx", speed)
+            checkRow(title: label, selected: abs(player.playbackSpeed - speed) < 0.01) {
+                player.setSpeed(speed)
+                dismiss()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var captionRows: some View {
+        checkRow(title: "Off", selected: player.activeCaptionName == "Off") {
+            player.selectCaptionTrack(id: nil)
+            dismiss()
+        }
+        if player.availableCaptionTracks.isEmpty {
+            Text("No captions available for this stream.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+        } else {
+            ForEach(player.availableCaptionTracks) { track in
+                checkRow(title: track.displayName, selected: track.isSelected) {
+                    player.selectCaptionTrack(id: track.id)
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var audioRows: some View {
+        if player.availableAudioTracks.isEmpty {
+            checkRow(title: "Original (Default)", selected: true) {
+                dismiss()
+            }
+        } else {
+            ForEach(player.availableAudioTracks) { track in
+                checkRow(
+                    title: track.displayName,
+                    subtitle: track.isOriginal ? "Original audio" : nil,
+                    selected: track.isSelected
+                ) {
+                    player.selectAudioTrack(id: track.id)
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var moreRows: some View {
+        Toggle(isOn: $fillMode) {
+            Label("Fill Screen (Zoom Crop)", systemImage: "arrow.up.left.and.arrow.down.right")
+                .font(.subheadline.weight(.medium))
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+
+        Toggle(isOn: $store.settings.autoPiPEnabled) {
+            Label("Auto PiP on Exit", systemImage: "pip.enter")
+                .font(.subheadline.weight(.medium))
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .onChange(of: store.settings.autoPiPEnabled) { _, _ in
+            store.save()
+        }
+
+        if let options = player.currentResolution?.videoOptions, !options.isEmpty {
+            Divider().padding(.vertical, 6)
+            Text("Direct Stream Sources")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 4)
+
+            ForEach(options) { opt in
+                checkRow(
+                    title: opt.label,
+                    subtitle: opt.clientName,
+                    selected: player.selectedQuality?.id == opt.id
+                ) {
+                    player.switchQuality(opt, cap: .auto)
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    private func checkRow(
+        title: String,
+        subtitle: String? = nil,
+        selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: selected ? "checkmark" : "")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.red)
+                    .frame(width: 22)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(selected ? .bold : .regular))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
