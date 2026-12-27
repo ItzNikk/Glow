@@ -230,7 +230,7 @@ struct TasteDashboardView: View {
                 LabeledContent("Active Context", value: neuro.currentBucketName)
                 LabeledContent("Total Signals", value: "\(neuro.state.totalInteractions)")
                 LabeledContent("Documents Indexed", value: "\(neuro.state.totalDocuments)")
-                Text("Everything stays on your iPhone. FlowNeuro learns from your watches, likes, searches, skips, and manual adjustments without any account.")
+                Text("Everything stays on your iPhone. GlowNeuro learns from your watches, likes, searches, skips, and manual adjustments without any account.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -247,8 +247,9 @@ struct TasteDashboardView: View {
                 }
             }
         }
+        .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         .navigationTitle("Your Taste")
-        .confirmationDialog("Reset all FlowNeuro learning data?", isPresented: $showResetConfirm, titleVisibility: .visible) {
+        .confirmationDialog("Reset all GlowNeuro learning data?", isPresented: $showResetConfirm, titleVisibility: .visible) {
             Button("Reset", role: .destructive) {
                 neuro.reset()
                 statusBanner = "Taste profile reset."

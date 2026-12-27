@@ -23,9 +23,10 @@ enum HomeFeedUpdate: Sendable {
 
 /// Phase 2 off-main-actor recommendation pipeline:
 /// 1) Filter: watched, blocked, not interested, duplicates, heavily over-shown.
-/// 2) Score: named signals (35% topic+semantic, 25% channel+subs, 20% completion, 10% freshness,
+/// 2) Score: named signals (34% topic+semantic, 24% channel+subs, 18% completion, 14% freshness,
 ///    10% exploration) plus post-sum penalties for repeat impressions & rejections.
-/// 3) Diversify: cap repeats of one channel or dominant topic near the top.
+/// 3) Diversify: strictly prevent adjacent same-channel cards across the top 16 and cap topic/channel
+///    repeats inside the top 12.
 /// 4) Persist embeddings keyed by video ID and guard non-English titles with NLLanguageRecognizer.
 actor FeedRanker {
     static let shared = FeedRanker()
@@ -133,20 +134,20 @@ actor FeedRanker {
                 }
             }
 
-            // Combined topic + semantic signal (35%)
+            // Combined topic + semantic signal (34%)
             let topicBlend = isColdStart ? max(0.35, globalSim) : globalSim
             let topicAndSemanticRaw = languageFallback || anchorVectors.isEmpty
                 ? topicBlend
                 : (topicBlend * 0.55) + (semanticSim * 0.45)
-            let topicContribution = topicAndSemanticRaw * 0.35
+            let topicContribution = topicAndSemanticRaw * 0.34
 
-            // Channel affinity & subscriptions (25%)
+            // Channel affinity & subscriptions (24%)
             let isSub = snapshot.subscribedChannelIDs.contains(video.channelId)
             let chAffinity = snapshot.channelScores[video.channelId] ?? 0.5
             let channelRaw = min(1.0, (isSub ? 0.55 : 0.0) + (chAffinity * 0.65))
-            let channelContribution = channelRaw * 0.25
+            let channelContribution = channelRaw * 0.24
 
-            // Watch completion history & popularity signal (20%)
+            // Watch completion history & popularity signal (18%)
             let completionRatio = snapshot.completionByVideo[video.id]
             let completionRaw: Double
             if let completionRatio {
@@ -159,11 +160,11 @@ actor FeedRanker {
             } else {
                 completionRaw = 0.42
             }
-            let completionContribution = completionRaw * 0.20
+            let completionContribution = completionRaw * 0.18
 
-            // Freshness signal (10%)
+            // Freshness signal (14%) — stronger weighting for uploads within the last 48h
             let freshnessRaw = freshnessScore(from: video.publishedText, isLive: video.isLive)
-            let freshnessContribution = freshnessRaw * 0.10
+            let freshnessContribution = freshnessRaw * 0.14
 
             // Exploration signal (10%) — boosts genuinely novel topics / explore source
             let isExplore = (sourceLabel == "New topic exploration") || (globalSim < 0.06 && !isColdStart)
@@ -272,7 +273,7 @@ actor FeedRanker {
         // Persist newly cached embeddings gently without blocking.
         flushCacheIfDirty()
 
-        // Stage 3: Diversify (max 1 per channel in top 10, avoid topic clumping)
+        // Stage 3: Diversify (max 1 per channel & max 2 per topic in top 12; strictly no adjacent same-channel in top 16)
         return diversify(scored)
     }
 
@@ -281,38 +282,59 @@ actor FeedRanker {
         var result: [RankedCandidate] = []
         var channelCounts: [String: Int] = [:]
         var topicCounts: [String: Int] = [:]
-        var recentTopics: [String] = []
+        var lastChannelKey: String?
+        var lastTopic: String?
+
+        func channelKey(for video: VideoItem) -> String {
+            video.channelId.isEmpty ? video.channelName.lowercased() : video.channelId
+        }
 
         while !pool.isEmpty {
-            let isTopZone = result.count < 12
-            let maxPerChannel = isTopZone ? 1 : 2
+            let inTop12 = result.count < 12
+            let inTop16 = result.count < 16
+            let maxPerChannel = inTop12 ? 1 : 2
             let maxPerTopicInTop = 2
 
-            if let pickIdx = pool.firstIndex(where: { item in
-                let chID = item.candidate.video.channelId
-                let chOK = chID.isEmpty || (channelCounts[chID] ?? 0) < maxPerChannel
+            // Tier 1: enforce channel cap, topic cap (top 12), no adjacent same channel (top 16), and no adjacent same topic.
+            let pickIdx = pool.firstIndex(where: { item in
+                let chKey = channelKey(for: item.candidate.video)
+                let chOK = chKey.isEmpty || (channelCounts[chKey] ?? 0) < maxPerChannel
+                let chNotAdj = !inTop16 || chKey.isEmpty || lastChannelKey != chKey
                 let topic = item.primaryTopic
-                let topicLimitOK = !isTopZone || topic.isEmpty || (topicCounts[topic] ?? 0) < maxPerTopicInTop
-                let notAdjacentSame = topic.isEmpty || recentTopics.last != topic
-                return chOK && topicLimitOK && notAdjacentSame
-            }) {
-                let chosen = pool.remove(at: pickIdx)
-                result.append(chosen.candidate)
-                let chID = chosen.candidate.video.channelId
-                if !chID.isEmpty {
-                    channelCounts[chID] = (channelCounts[chID] ?? 0) + 1
-                }
-                if !chosen.primaryTopic.isEmpty {
-                    topicCounts[chosen.primaryTopic] = (topicCounts[chosen.primaryTopic] ?? 0) + 1
-                    recentTopics.append(chosen.primaryTopic)
-                }
+                let topicLimitOK = !inTop12 || topic.isEmpty || (topicCounts[topic] ?? 0) < maxPerTopicInTop
+                let topicNotAdj = topic.isEmpty || lastTopic != topic
+                return chOK && chNotAdj && topicLimitOK && topicNotAdj
+            })
+            // Tier 2: still enforce no adjacent same channel (top 16) and topic cap (top 12).
+            ?? pool.firstIndex(where: { item in
+                let chKey = channelKey(for: item.candidate.video)
+                let chNotAdj = !inTop16 || chKey.isEmpty || lastChannelKey != chKey
+                let topic = item.primaryTopic
+                let topicLimitOK = !inTop12 || topic.isEmpty || (topicCounts[topic] ?? 0) < maxPerTopicInTop
+                return chNotAdj && topicLimitOK
+            })
+            // Tier 3: strictly avoid adjacent same-channel cards across the whole top 16.
+            ?? (inTop16 ? pool.firstIndex(where: { item in
+                let chKey = channelKey(for: item.candidate.video)
+                return chKey.isEmpty || lastChannelKey != chKey
+            }) : nil)
+            // Tier 4: only if every remaining item shares the same channel.
+            ?? 0
+
+            let chosen = pool.remove(at: pickIdx)
+            result.append(chosen.candidate)
+            let chKey = channelKey(for: chosen.candidate.video)
+            if !chKey.isEmpty {
+                channelCounts[chKey] = (channelCounts[chKey] ?? 0) + 1
+                lastChannelKey = chKey
             } else {
-                let fallback = pool.removeFirst()
-                result.append(fallback.candidate)
-                if !fallback.primaryTopic.isEmpty {
-                    topicCounts[fallback.primaryTopic] = (topicCounts[fallback.primaryTopic] ?? 0) + 1
-                    recentTopics.append(fallback.primaryTopic)
-                }
+                lastChannelKey = nil
+            }
+            if !chosen.primaryTopic.isEmpty {
+                topicCounts[chosen.primaryTopic] = (topicCounts[chosen.primaryTopic] ?? 0) + 1
+                lastTopic = chosen.primaryTopic
+            } else {
+                lastTopic = nil
             }
         }
         return result
@@ -381,12 +403,16 @@ actor FeedRanker {
         let lower = publishedText.lowercased()
         if lower.isEmpty { return 0.5 }
         let num = Double(lower.filter { $0.isNumber }) ?? 1.0
-        if lower.contains("minute") || lower.contains("second") { return 0.98 }
-        if lower.contains("hour") { return max(0.75, 0.95 - (num * 0.008)) }
-        if lower.contains("day") { return max(0.50, 0.80 - (num * 0.04)) }
-        if lower.contains("week") { return max(0.32, 0.52 - (num * 0.05)) }
-        if lower.contains("month") { return max(0.16, 0.34 - (num * 0.02)) }
-        if lower.contains("year") { return max(0.05, 0.16 - (num * 0.02)) }
+        if lower.contains("minute") || lower.contains("second") { return 1.0 }
+        if lower.contains("hour") { return max(0.82, 0.98 - (num * 0.004)) }
+        if lower.contains("yesterday") { return 0.85 }
+        if lower.contains("day") {
+            if num <= 2.0 { return max(0.80, 0.88 - (num * 0.04)) }
+            return max(0.42, 0.74 - (num * 0.045))
+        }
+        if lower.contains("week") { return max(0.30, 0.50 - (num * 0.05)) }
+        if lower.contains("month") { return max(0.14, 0.32 - (num * 0.02)) }
+        if lower.contains("year") { return max(0.05, 0.14 - (num * 0.02)) }
         return 0.45
     }
 
@@ -476,27 +502,52 @@ final class GlowFeedEngine {
         case .sports: return (["sports highlights match"], "Sports")
         case .home:
             if store.isIncognito {
-                return (["trending videos", "popular science technology", "new music 2026"], "Incognito")
+                let neutralExplore = Array(explorationTopics.shuffled().prefix(2))
+                return (["trending videos"] + neutralExplore, "Incognito")
             }
             let cachedPlanned = HomeFeedCache.shared.plannedQueries()
-            if store.settings.appleAIEnabled && !cachedPlanned.isEmpty {
-                return (Array(cachedPlanned.shuffled().prefix(3)), "Apple AI + Neuro")
-            }
-            let topTopics = neuro.topTopics.prefix(12).map(\.0)
             var queries: [String] = []
-            if let firstSearch = store.recentSearches.first, !firstSearch.isEmpty {
-                queries.append(firstSearch)
+            var usedLower = Set<String>()
+
+            func appendDistinct(_ raw: String) {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = trimmed.lowercased()
+                guard !trimmed.isEmpty, usedLower.insert(key).inserted else { return }
+                queries.append(trimmed)
             }
-            if topTopics.count >= 3 {
-                // Rotate across distinct top topics instead of always querying the same #1 topic!
-                queries.append(contentsOf: topTopics.shuffled().prefix(3))
-            } else if let first = topTopics.first {
-                queries.append(first)
-                queries.append("popular videos today")
+
+            let label: String
+            if store.settings.appleAIEnabled && !cachedPlanned.isEmpty {
+                label = "Apple AI + Neuro"
+                for q in cachedPlanned.shuffled().prefix(2) {
+                    appendDistinct(q)
+                }
             } else {
-                queries = ["trending videos", "popular technology science", "new music 2026"]
+                label = "GlowNeuro"
+                let distinctTopics = Array(Set(neuro.topTopics.prefix(12).map(\.0)))
+                for topic in distinctTopics.shuffled().prefix(2) {
+                    appendDistinct(topic)
+                }
+                if queries.count < 2, let firstSearch = store.recentSearches.first {
+                    appendDistinct(firstSearch)
+                }
+                if queries.count < 2 {
+                    appendDistinct("trending videos")
+                }
+                if queries.count < 2 {
+                    appendDistinct("popular technology science")
+                }
             }
-            return (Array(queries.prefix(3)), "GlowNeuro")
+
+            // Always blend 1 exploration angle so refreshes feel visibly fresher.
+            let explorePool = explorationTopics.filter { topic in
+                let tl = topic.lowercased()
+                return !usedLower.contains(where: { tl.contains($0) || $0.contains(tl) })
+            }
+            if let explore = (explorePool.isEmpty ? explorationTopics : explorePool).randomElement() {
+                appendDistinct(explore)
+            }
+            return (Array(queries.prefix(3)), label)
         }
     }
 
@@ -511,12 +562,35 @@ final class GlowFeedEngine {
         let subscriptions = isIncognito ? [] : Array(store.subscriptions.shuffled().prefix(category == .subs ? 15 : (isManualRefresh ? 3 : 6)))
         var planned = immediateQueries(for: category, store: store, neuro: neuro)
         if isManualRefresh && category == .home && !isIncognito {
-            var rotated = Array(neuro.topTopics.shuffled().prefix(2).map(\.0))
-            if rotated.count < 2 {
-                rotated.append(contentsOf: explorationTopics.shuffled().prefix(2 - rotated.count))
+            var blended: [String] = []
+            var usedLower = Set<String>()
+            let cachedPlanned = store.settings.appleAIEnabled ? HomeFeedCache.shared.plannedQueries() : []
+            let seedPool = cachedPlanned.isEmpty
+                ? Array(Set(neuro.topTopics.prefix(12).map(\.0))).shuffled()
+                : cachedPlanned.shuffled()
+            for item in seedPool.prefix(2) {
+                let key = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !key.isEmpty && usedLower.insert(key).inserted {
+                    blended.append(item)
+                }
             }
-            if !rotated.isEmpty {
-                planned = (Array(rotated.prefix(2)), planned.label)
+            if blended.count < 2 {
+                for extra in explorationTopics.shuffled() where blended.count < 2 {
+                    let key = extra.lowercased()
+                    if usedLower.insert(key).inserted {
+                        blended.append(extra)
+                    }
+                }
+            }
+            let explorePool = explorationTopics.filter { topic in
+                let tl = topic.lowercased()
+                return !usedLower.contains(where: { tl.contains($0) || $0.contains(tl) })
+            }
+            if let explore = (explorePool.isEmpty ? explorationTopics : explorePool).randomElement() {
+                blended.append(explore)
+            }
+            if !blended.isEmpty {
+                planned = (Array(blended.prefix(3)), planned.label)
             }
         }
         let topTopics = isIncognito ? [] : neuro.topTopics.prefix(8).map(\.0)
@@ -529,11 +603,18 @@ final class GlowFeedEngine {
             .prefix(2)
             .map(\.video.id)
 
-        // Pick 1 exploration topic not already dominating topTopics
+        let exploreTopicSet = Set(explorationTopics.map { $0.lowercased() })
+        let plannedLowerSet = Set(planned.queries.map { $0.lowercased() })
+        let plannedHasExplore = !plannedLowerSet.isDisjoint(with: exploreTopicSet)
+
+        // Pick 1 exploration topic not already dominating topTopics or planned.queries
         let explorePool = explorationTopics.filter { topic in
-            !topTopics.contains(where: { topic.lowercased().contains($0.lowercased()) })
+            let tl = topic.lowercased()
+            return !plannedLowerSet.contains(tl)
+                && !topTopics.contains(where: { tl.contains($0.lowercased()) })
         }
         let exploreQuery = (isManualRefresh ? explorePool.randomElement() : explorePool.first)
+            ?? explorationTopics.first(where: { !plannedLowerSet.contains($0.lowercased()) })
             ?? explorationTopics.randomElement() ?? "science documentary"
 
         return AsyncStream { continuation in
@@ -542,6 +623,11 @@ final class GlowFeedEngine {
                 var firstError: String?
 
                 if category == .subs {
+                    if isIncognito {
+                        continuation.yield(.finished(hadAnySuccess: true, errorMessage: nil))
+                        continuation.finish()
+                        return
+                    }
                     if !subscriptions.isEmpty {
                         var hydratedInfos: [ChannelInfo] = []
                         await withTaskGroup(of: (ChannelInfo?, [VideoItem]).self) { group in
@@ -605,8 +691,9 @@ final class GlowFeedEngine {
                             }
                         }
 
-                        // B) Topic searches (from cached AI plan or FlowNeuro)
+                        // B) Topic searches (from cached AI plan or FlowNeuro) + blended exploration angle
                         for q in planned.queries {
+                            let isExploreQuery = exploreTopicSet.contains(q.lowercased())
                             group.addTask {
                                 guard !Task.isCancelled else { return .none }
                                 do {
@@ -614,12 +701,12 @@ final class GlowFeedEngine {
                                     guard !Task.isCancelled else { return .none }
                                     let ranked = await FeedRanker.shared.rankWithExplanations(
                                         candidates: page.bundle.videos.filter { !$0.isShort },
-                                        sourceLabel: "Topic: \(q)",
+                                        sourceLabel: isExploreQuery ? "New topic exploration" : "Topic: \(q)",
                                         snapshot: snapshot
                                     )
                                     if !ranked.isEmpty {
                                         await self.storeExplanations(ranked)
-                                        continuation.yield(.videosBatch(ranked.map(\.video), continuation: page.continuation, source: "search"))
+                                        continuation.yield(.videosBatch(ranked.map(\.video), continuation: page.continuation, source: isExploreQuery ? "explore" : "search"))
                                         return .ok
                                     }
                                     return .none
@@ -670,23 +757,25 @@ final class GlowFeedEngine {
                             return .none
                         }
 
-                        // D) Small share of new/exploration topics
-                        group.addTask {
-                            guard !Task.isCancelled else { return .none }
-                            guard let page = try? await InnerTubeService.shared.fetchSearchPage(query: exploreQuery, filter: .videos, continuation: nil),
-                                  !page.bundle.videos.isEmpty else { return .none }
-                            guard !Task.isCancelled else { return .none }
-                            let ranked = await FeedRanker.shared.rankWithExplanations(
-                                candidates: Array(page.bundle.videos.filter { !$0.isShort }.prefix(4)),
-                                sourceLabel: "New topic exploration",
-                                snapshot: snapshot
-                            )
-                            if !ranked.isEmpty {
-                                await self.storeExplanations(ranked)
-                                continuation.yield(.videosBatch(ranked.map(\.video), continuation: nil, source: "explore"))
-                                return .ok
+                        // D) Small share of new/exploration topics (skip if planned.queries already includes an exploration angle)
+                        if !plannedHasExplore {
+                            group.addTask {
+                                guard !Task.isCancelled else { return .none }
+                                guard let page = try? await InnerTubeService.shared.fetchSearchPage(query: exploreQuery, filter: .videos, continuation: nil),
+                                      !page.bundle.videos.isEmpty else { return .none }
+                                guard !Task.isCancelled else { return .none }
+                                let ranked = await FeedRanker.shared.rankWithExplanations(
+                                    candidates: Array(page.bundle.videos.filter { !$0.isShort }.prefix(4)),
+                                    sourceLabel: "New topic exploration",
+                                    snapshot: snapshot
+                                )
+                                if !ranked.isEmpty {
+                                    await self.storeExplanations(ranked)
+                                    continuation.yield(.videosBatch(ranked.map(\.video), continuation: nil, source: "explore"))
+                                    return .ok
+                                }
+                                return .none
                             }
-                            return .none
                         }
 
                         // E) Subscribed channels shelf
@@ -943,7 +1032,11 @@ final class GlowFeedEngine {
         store: LocalStore,
         neuro: GlowNeuroEngine
     ) async -> (videos: [VideoItem], nextToken: String?) {
-        let snapshot = neuro.rankSnapshot(subscribedChannelIDs: store.subscribedChannelIDs)
+        let isIncognito = store.isIncognito
+        if category == .subs && isIncognito {
+            return ([], nil)
+        }
+        let snapshot = neuro.rankSnapshot(subscribedChannelIDs: isIncognito ? [] : store.subscribedChannelIDs)
 
         // 1) Try native InnerTube continuation token first.
         if let token, !token.isEmpty {
@@ -977,8 +1070,8 @@ final class GlowFeedEngine {
             }
         }
 
-        // 2) Infinite fallback: rotate through personalized topics, recent searches, subs & exploration.
-        let fallbackQueries = buildInfiniteFallbackQueries(for: category, store: store, neuro: neuro)
+        // 2) Infinite fallback: neutral trending/exploration queries in Incognito; otherwise rotate topics, searches, subs & exploration.
+        let fallbackQueries = buildInfiniteFallbackQueries(for: category, store: store, neuro: neuro, isIncognito: isIncognito)
         guard !fallbackQueries.isEmpty else { return ([], nil) }
         let query = fallbackQueries[pageNumber % fallbackQueries.count]
         let filter: SearchFilter = (category == .music) ? .music : .videos
@@ -988,7 +1081,7 @@ final class GlowFeedEngine {
             let raw = (category == .home) ? page.bundle.videos.filter { !$0.isShort } : page.bundle.videos
             let ranked = await FeedRanker.shared.rankWithExplanations(
                 candidates: raw,
-                sourceLabel: category == .home ? "Topic: \(query)" : category.rawValue,
+                sourceLabel: category == .home ? (isIncognito ? "Trending / Explore" : "Topic: \(query)") : category.rawValue,
                 snapshot: snapshot
             )
             storeExplanations(ranked)
@@ -998,12 +1091,18 @@ final class GlowFeedEngine {
         }
     }
 
-    private func buildInfiniteFallbackQueries(for category: HomeCategoryTab, store: LocalStore, neuro: GlowNeuroEngine) -> [String] {
+    private func buildInfiniteFallbackQueries(
+        for category: HomeCategoryTab,
+        store: LocalStore,
+        neuro: GlowNeuroEngine,
+        isIncognito: Bool
+    ) -> [String] {
         switch category {
         case .trending:
             let regionName = GlowRegions.displayName(for: store.settings.regionCode)
             return ["trending videos \(regionName)", "viral videos \(regionName)", "popular today \(regionName)", "top news \(regionName)", "popular entertainment \(regionName)"]
         case .subs:
+            guard !isIncognito else { return [] }
             return store.subscriptions.map { $0.name }.filter { !$0.isEmpty }
         case .music:
             return ["top music hits 2026", "indie pop official audio", "hip hop new releases", "electronic chill music", "rock classics official", "acoustic live sessions"]
@@ -1019,11 +1118,13 @@ final class GlowFeedEngine {
             return ["sports highlights", "football highlights", "basketball highlights", "formula 1 highlights", "tennis highlights"]
         case .home:
             var pool: [String] = []
-            pool.append(contentsOf: HomeFeedCache.shared.plannedQueries())
-            pool.append(contentsOf: neuro.topTopics.prefix(12).map { "\($0.0) new" })
-            pool.append(contentsOf: store.recentSearches.prefix(8))
+            if !isIncognito {
+                pool.append(contentsOf: HomeFeedCache.shared.plannedQueries())
+                pool.append(contentsOf: neuro.topTopics.prefix(12).map { "\($0.0) new" })
+                pool.append(contentsOf: store.recentSearches.prefix(8))
+            }
             pool.append(contentsOf: explorationTopics)
-            pool.append(contentsOf: ["documentary full", "popular videos today", "how it works explained", "deep dive video essay", "behind the scenes"])
+            pool.append(contentsOf: ["trending videos today", "documentary full", "popular videos today", "how it works explained", "deep dive video essay", "behind the scenes"])
             var seen = Set<String>()
             return pool.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty && seen.insert($0.lowercased()).inserted }
         }

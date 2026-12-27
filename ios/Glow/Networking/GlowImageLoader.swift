@@ -11,12 +11,12 @@ actor GlowImageLoader {
     /// Synchronous memory lookup used by views to avoid a placeholder flash on scroll.
     static let memoryCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
-        cache.countLimit = 140
-        cache.totalCostLimit = 64 * 1024 * 1024 // 64 MB
+        cache.countLimit = 180
+        cache.totalCostLimit = 80 * 1024 * 1024 // 80 MB
         return cache
     }()
 
-    private static let maxDiskBytes: Int64 = 120 * 1024 * 1024 // 120 MB
+    private static let maxDiskBytes: Int64 = 140 * 1024 * 1024 // 140 MB
 
     private let diskDirectory: URL
     private let session: URLSession
@@ -100,11 +100,17 @@ actor GlowImageLoader {
     }
 
     func prefetch(urls: [URL], maxPixelSize: Int = 640) {
-        for url in urls.prefix(6) {
+        var queuedKeys = Set<String>()
+        var scheduled = 0
+        for url in urls {
+            guard scheduled < 8 else { break }
             let key = Self.cacheKey(for: url, maxPixelSize: maxPixelSize)
-            if Self.memoryCache.object(forKey: key as NSString) != nil || inFlight[key] != nil {
+            if Self.memoryCache.object(forKey: key as NSString) != nil
+                || inFlight[key] != nil
+                || !queuedKeys.insert(key).inserted {
                 continue
             }
+            scheduled += 1
             Task.detached(priority: .utility) {
                 _ = await GlowImageLoader.shared.image(for: url, maxPixelSize: maxPixelSize)
             }
@@ -147,7 +153,8 @@ actor GlowImageLoader {
     nonisolated private static func downsample(data: Data, maxPixelSize: Int) -> UIImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
-            return UIImage(data: data)
+            guard let fallback = UIImage(data: data) else { return nil }
+            return fallback.preparingForDisplay() ?? fallback
         }
         let downsampleOptions = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -156,7 +163,8 @@ actor GlowImageLoader {
             kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize)
         ] as CFDictionary
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, downsampleOptions) else {
-            return UIImage(data: data)
+            guard let fallback = UIImage(data: data) else { return nil }
+            return fallback.preparingForDisplay() ?? fallback
         }
         return UIImage(cgImage: cgImage)
     }

@@ -21,7 +21,15 @@ final class LocalStore: ObservableObject {
     @Published var profiles: [GlowProfile] = [GlowProfile.defaultProfile]
     @Published var activeProfileId: String = GlowProfile.defaultID
     @Published var isIncognito: Bool = false
+    @Published var incognitoSearches: [String] = []
     @Published var profileRevision: Int = 0
+
+    // O(1) lookup indexes so large Takeout imports (25k+ history entries) never lag scroll/rendering.
+    private var historyByID: [String: HistoryEntry] = [:]
+    private var favoriteIDs: Set<String> = []
+    private var bookmarkedShortIDs: Set<String> = []
+    private var subscriptionByID: [String: ChannelInfo] = [:]
+    private var watchLaterIDs: Set<String> = []
 
     var activeProfile: GlowProfile {
         profiles.first(where: { $0.id == activeProfileId }) ?? profiles.first ?? GlowProfile.defaultProfile
@@ -132,6 +140,9 @@ final class LocalStore: ObservableObject {
     func setIncognito(_ enabled: Bool) {
         guard isIncognito != enabled else { return }
         isIncognito = enabled
+        if !enabled {
+            incognitoSearches.removeAll()
+        }
         profileRevision += 1
     }
 
@@ -172,6 +183,7 @@ final class LocalStore: ObservableObject {
             let nextID = profiles[0].id
             activeProfileId = nextID
             isIncognito = false
+            incognitoSearches.removeAll()
             saveProfilesRegistry()
             let sharedDownloads = downloads
             load()
@@ -194,6 +206,7 @@ final class LocalStore: ObservableObject {
         let sharedSettings = settings
         activeProfileId = id
         isIncognito = false
+        incognitoSearches.removeAll()
         saveProfilesRegistry()
         history = []
         favorites = []
@@ -203,6 +216,7 @@ final class LocalStore: ObservableObject {
         recentSearches = []
         notifications = []
         seenUploadIDs = [:]
+        rebuildIndexes()
         load()
         // Keep shared device downloads accessible across profiles and inherit theme/quality if new profile is empty.
         if downloads.isEmpty && !sharedDownloads.isEmpty {
@@ -238,6 +252,35 @@ final class LocalStore: ObservableObject {
         notifications = snap.notifications ?? []
         seenUploadIDs = snap.seenUploadIDs ?? [:]
         settings = snap.settings
+        rebuildIndexes()
+    }
+
+    func rebuildIndexes() {
+        historyByID.removeAll(keepingCapacity: true)
+        for entry in history {
+            if historyByID[entry.video.id] == nil {
+                historyByID[entry.video.id] = entry
+            }
+        }
+        favoriteIDs = Set(favorites.map(\.id))
+        bookmarkedShortIDs = Set(bookmarkedShorts.map(\.id))
+        rebuildSubscriptionIndex()
+        rebuildWatchLaterIndex()
+    }
+
+    private func rebuildSubscriptionIndex() {
+        subscriptionByID.removeAll(keepingCapacity: true)
+        for ch in subscriptions {
+            subscriptionByID[ch.id] = ch
+        }
+    }
+
+    private func rebuildWatchLaterIndex() {
+        if let wl = watchLaterPlaylist {
+            watchLaterIDs = Set(wl.items.map(\.id))
+        } else {
+            watchLaterIDs.removeAll(keepingCapacity: true)
+        }
     }
 
     func save() {
@@ -278,6 +321,7 @@ final class LocalStore: ObservableObject {
     func recordHistory(video: VideoItem, positionSeconds: Double, durationSeconds: Double) {
         guard !isIncognito else { return }
         let ratio = durationSeconds > 0 ? min(1.0, max(0.0, positionSeconds / durationSeconds)) : 0
+        let updated: HistoryEntry
         if let idx = history.firstIndex(where: { $0.video.id == video.id }) {
             var entry = history.remove(at: idx)
             entry.video = video
@@ -285,27 +329,40 @@ final class LocalStore: ObservableObject {
             entry.positionSeconds = positionSeconds
             entry.completionRatio = max(entry.completionRatio, ratio)
             entry.watchCount += 1
-            history.insert(entry, at: 0)
+            updated = entry
         } else {
-            history.insert(
-                HistoryEntry(
-                    video: video,
-                    lastWatchedAt: Date(),
-                    positionSeconds: positionSeconds,
-                    completionRatio: ratio,
-                    watchCount: 1
-                ),
-                at: 0
+            updated = HistoryEntry(
+                video: video,
+                lastWatchedAt: Date(),
+                positionSeconds: positionSeconds,
+                completionRatio: ratio,
+                watchCount: 1
             )
         }
+        history.insert(updated, at: 0)
+        historyByID[video.id] = updated
         if history.count > 25000 {
+            let dropped = history.suffix(from: 25000)
+            for item in dropped {
+                historyByID.removeValue(forKey: item.video.id)
+            }
             history = Array(history.prefix(25000))
         }
         save()
     }
 
+    func historyEntry(for videoId: String) -> HistoryEntry? {
+        guard !isIncognito else { return nil }
+        return historyByID[videoId]
+    }
+
+    func watchProgress(for videoId: String) -> Double {
+        guard !isIncognito, let entry = historyByID[videoId] else { return 0 }
+        return entry.completionRatio > 0.05 ? min(1.0, entry.completionRatio) : 0
+    }
+
     func resumePosition(for videoId: String) -> Double {
-        guard let entry = history.first(where: { $0.video.id == videoId }) else { return 0 }
+        guard !isIncognito, let entry = historyByID[videoId] else { return 0 }
         if entry.positionSeconds < 10 || entry.completionRatio >= 0.92 { return 0 }
         return entry.positionSeconds
     }
@@ -314,72 +371,99 @@ final class LocalStore: ObservableObject {
         guard let idx = history.firstIndex(where: { $0.video.id == videoId }) else { return }
         history[idx].positionSeconds = 0
         history[idx].completionRatio = 0
+        historyByID[videoId] = history[idx]
+        save()
+    }
+
+    func removeHistoryEntry(videoId: String) {
+        history.removeAll(where: { $0.video.id == videoId })
+        historyByID.removeValue(forKey: videoId)
         save()
     }
 
     var continueWatching: [HistoryEntry] {
-        history.filter { !$0.video.isShort && !$0.video.isMusic && $0.positionSeconds > 15 && $0.completionRatio < 0.88 }
+        guard !isIncognito else { return [] }
+        return history.filter { !$0.video.isShort && !$0.video.isMusic && $0.positionSeconds > 15 && $0.completionRatio < 0.88 }
     }
 
     func clearHistory() {
         history.removeAll()
+        historyByID.removeAll()
         save()
     }
 
     // MARK: - Favorites
 
     func isFavorite(_ videoId: String) -> Bool {
-        favorites.contains(where: { $0.id == videoId })
+        favoriteIDs.contains(videoId)
     }
 
     func toggleFavorite(_ video: VideoItem) {
         if let idx = favorites.firstIndex(where: { $0.id == video.id }) {
             favorites.remove(at: idx)
+            favoriteIDs.remove(video.id)
         } else {
             favorites.insert(video, at: 0)
+            favoriteIDs.insert(video.id)
         }
+        save()
+    }
+
+    func removeFavorite(videoId: String) {
+        favorites.removeAll(where: { $0.id == videoId })
+        favoriteIDs.remove(videoId)
         save()
     }
 
     // MARK: - Bookmarked Shorts
 
     func isShortBookmarked(_ videoId: String) -> Bool {
-        bookmarkedShorts.contains(where: { $0.id == videoId })
+        bookmarkedShortIDs.contains(videoId)
     }
 
     func toggleShortBookmark(_ video: VideoItem) {
         if let idx = bookmarkedShorts.firstIndex(where: { $0.id == video.id }) {
             bookmarkedShorts.remove(at: idx)
+            bookmarkedShortIDs.remove(video.id)
         } else {
             bookmarkedShorts.insert(video, at: 0)
+            bookmarkedShortIDs.insert(video.id)
         }
+        save()
+    }
+
+    func removeBookmarkedShort(videoId: String) {
+        bookmarkedShorts.removeAll(where: { $0.id == videoId })
+        bookmarkedShortIDs.remove(videoId)
         save()
     }
 
     // MARK: - Subscriptions
 
     func isSubscribed(_ channelId: String) -> Bool {
-        subscriptions.contains(where: { $0.id == channelId })
+        subscriptionByID[channelId] != nil
     }
 
     func toggleSubscription(_ channel: ChannelInfo) {
         if let idx = subscriptions.firstIndex(where: { $0.id == channel.id }) {
             subscriptions.remove(at: idx)
+            subscriptionByID.removeValue(forKey: channel.id)
         } else {
             var copy = channel
             copy.isSubscribed = true
             subscriptions.insert(copy, at: 0)
+            subscriptionByID[copy.id] = copy
         }
         save()
     }
 
     var subscribedChannelIDs: Set<String> {
-        Set(subscriptions.map(\.id))
+        Set(subscriptionByID.keys)
     }
 
     func resolvedChannelAvatar(channelId: String, current: String) -> String {
         if !current.isEmpty { return current }
-        guard !channelId.isEmpty, let match = subscriptions.first(where: { $0.id == channelId }) else {
+        guard !channelId.isEmpty, let match = subscriptionByID[channelId] else {
             return ""
         }
         return match.avatarURL
@@ -390,7 +474,7 @@ final class LocalStore: ObservableObject {
         if !trimmed.isEmpty && !trimmed.hasPrefix("UC") && trimmed.lowercased() != "unknown" {
             return trimmed
         }
-        if !channelId.isEmpty, let match = subscriptions.first(where: { $0.id == channelId }),
+        if !channelId.isEmpty, let match = subscriptionByID[channelId],
            !match.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return match.name
         }
@@ -434,6 +518,7 @@ final class LocalStore: ObservableObject {
             subscriptions[idx] = existing
         }
         if changed {
+            rebuildSubscriptionIndex()
             save()
         }
     }
@@ -483,19 +568,22 @@ final class LocalStore: ObservableObject {
     }
 
     func isInWatchLater(_ videoId: String) -> Bool {
-        watchLaterPlaylist?.items.contains(where: { $0.id == videoId }) ?? false
+        watchLaterIDs.contains(videoId)
     }
 
     func toggleWatchLater(_ video: VideoItem) {
         if let idx = playlists.firstIndex(where: { $0.name.caseInsensitiveCompare("Watch later") == .orderedSame }) {
             if let itemIdx = playlists[idx].items.firstIndex(where: { $0.id == video.id }) {
                 playlists[idx].items.remove(at: itemIdx)
+                watchLaterIDs.remove(video.id)
             } else {
                 playlists[idx].items.insert(video, at: 0)
+                watchLaterIDs.insert(video.id)
             }
             save()
         } else {
             playlists.insert(UserPlaylist(name: "Watch later", items: [video]), at: 0)
+            watchLaterIDs.insert(video.id)
             save()
         }
     }
@@ -505,11 +593,13 @@ final class LocalStore: ObservableObject {
         guard !trimmed.isEmpty else { return }
         let items = initialVideo.map { [$0] } ?? []
         playlists.insert(UserPlaylist(name: trimmed, items: items), at: 0)
+        rebuildWatchLaterIndex()
         save()
     }
 
     func deletePlaylist(id: String) {
         playlists.removeAll(where: { $0.id == id })
+        rebuildWatchLaterIndex()
         save()
     }
 
@@ -517,6 +607,9 @@ final class LocalStore: ObservableObject {
         guard let idx = playlists.firstIndex(where: { $0.id == id }) else { return }
         if !playlists[idx].items.contains(where: { $0.id == video.id }) {
             playlists[idx].items.append(video)
+            if playlists[idx].name.caseInsensitiveCompare("Watch later") == .orderedSame {
+                watchLaterIDs.insert(video.id)
+            }
             save()
         }
     }
@@ -524,6 +617,9 @@ final class LocalStore: ObservableObject {
     func removeVideo(at offsets: IndexSet, fromPlaylist id: String) {
         guard let idx = playlists.firstIndex(where: { $0.id == id }) else { return }
         playlists[idx].items.remove(atOffsets: offsets)
+        if playlists[idx].name.caseInsensitiveCompare("Watch later") == .orderedSame {
+            rebuildWatchLaterIndex()
+        }
         save()
     }
 
@@ -560,9 +656,12 @@ final class LocalStore: ObservableObject {
     // MARK: - Recent Searches
 
     func addRecentSearch(_ query: String) {
-        guard !isIncognito else { return }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if isIncognito {
+            addIncognitoSearch(trimmed)
+            return
+        }
         recentSearches.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
         recentSearches.insert(trimmed, at: 0)
         if recentSearches.count > 20 {
@@ -571,9 +670,32 @@ final class LocalStore: ObservableObject {
         save()
     }
 
+    func removeRecentSearch(_ query: String) {
+        recentSearches.removeAll { $0.caseInsensitiveCompare(query) == .orderedSame }
+        save()
+    }
+
     func clearRecentSearches() {
         recentSearches.removeAll()
         save()
+    }
+
+    func addIncognitoSearch(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        incognitoSearches.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        incognitoSearches.insert(trimmed, at: 0)
+        if incognitoSearches.count > 12 {
+            incognitoSearches = Array(incognitoSearches.prefix(12))
+        }
+    }
+
+    func removeIncognitoSearch(_ query: String) {
+        incognitoSearches.removeAll { $0.caseInsensitiveCompare(query) == .orderedSame }
+    }
+
+    func clearIncognitoSearches() {
+        incognitoSearches.removeAll()
     }
 
     // MARK: - Export / Import Backup
@@ -607,6 +729,7 @@ final class LocalStore: ObservableObject {
         if let neuroJSON = bundle.neuroProfileJSON {
             _ = GlowNeuroEngine.shared.importJSONString(neuroJSON)
         }
+        rebuildIndexes()
         save()
         return true
     }
@@ -622,6 +745,8 @@ final class LocalStore: ObservableObject {
         bookmarkedShorts.removeAll()
         downloads.removeAll()
         recentSearches.removeAll()
+        incognitoSearches.removeAll()
+        rebuildIndexes()
         GlowNeuroEngine.shared.reset()
         save()
     }

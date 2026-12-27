@@ -261,6 +261,7 @@ enum YouTubeDataImporter {
                 added += 1
             }
         }
+        store.rebuildIndexes()
         store.save()
         return .subscriptions(added: added, total: store.subscriptions.count)
     }
@@ -330,6 +331,7 @@ enum YouTubeDataImporter {
             if store.history.count > 25000 {
                 store.history = Array(store.history.prefix(25000))
             }
+            store.rebuildIndexes()
             store.save()
             // Learn from the ENTIRE imported history in one fast batch write.
             neuro.recordBatchWatches(neuroBatch)
@@ -369,6 +371,7 @@ enum YouTubeDataImporter {
                 added += 1
             }
         }
+        store.rebuildIndexes()
         store.save()
         return .subscriptions(added: added, total: store.subscriptions.count)
     }
@@ -390,6 +393,7 @@ enum YouTubeDataImporter {
             return .unknown("No valid video IDs found in playlist CSV.")
         }
         store.playlists.insert(UserPlaylist(name: name, items: items), at: 0)
+        store.rebuildIndexes()
         store.save()
         return .playlist(name: name, count: items.count)
     }

@@ -126,6 +126,7 @@ struct ProfileSwitcherSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
             .navigationTitle("Profiles")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

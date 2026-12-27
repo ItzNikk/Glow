@@ -1,12 +1,40 @@
 import SwiftUI
 
+extension GlowAccentChoice {
+    var overrideColor: Color? {
+        switch self {
+        case .theme: return nil
+        case .red: return Color(red: 0.94, green: 0.24, blue: 0.24)
+        case .blue: return .blue
+        case .indigo: return .indigo
+        case .purple: return .purple
+        case .teal: return .teal
+        case .green: return .green
+        case .orange: return .orange
+        case .pink: return .pink
+        case .monochrome: return .primary
+        }
+    }
+}
+
 struct GlowPalette {
     let accent: Color
     let background: Color?
     let colorScheme: ColorScheme?
     let isOLED: Bool
 
-    static func forTheme(_ theme: GlowThemeID) -> GlowPalette {
+    static func forTheme(_ theme: GlowThemeID, accentChoice: GlowAccentChoice = .theme) -> GlowPalette {
+        let base = basePalette(for: theme)
+        guard let custom = accentChoice.overrideColor else { return base }
+        return GlowPalette(
+            accent: custom,
+            background: base.background,
+            colorScheme: base.colorScheme,
+            isOLED: base.isOLED
+        )
+    }
+
+    private static func basePalette(for theme: GlowThemeID) -> GlowPalette {
         switch theme {
         case .system:
             return GlowPalette(

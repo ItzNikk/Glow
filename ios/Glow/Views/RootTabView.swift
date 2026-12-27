@@ -17,6 +17,7 @@ struct RootTabView: View {
     @StateObject private var shortsController = ShortsFeedController()
     @State private var selectedTab: GlowTab = .home
     @State private var previousTab: GlowTab = .home
+    @State private var didApplyDefaultTab: Bool = false
     @State private var lastHomeTapAt: Date = .distantPast
     @State private var isUnlocked: Bool = true
     @State private var authError: String?
@@ -45,6 +46,21 @@ struct RootTabView: View {
                 .presentationDragIndicator(.visible)
         }
         .onAppear {
+            if !didApplyDefaultTab {
+                didApplyDefaultTab = true
+                let target: GlowTab
+                switch store.settings.defaultTab {
+                case .home: target = .home
+                case .shorts: target = .shorts
+                case .music: target = .music
+                case .you: target = .you
+                }
+                selectedTab = target
+                previousTab = target == .shorts ? .home : target
+                if target == .shorts {
+                    shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+                }
+            }
             if store.settings.faceIDLockEnabled {
                 isUnlocked = false
                 authenticate()
@@ -113,6 +129,7 @@ struct RootTabView: View {
                     return
                 }
                 if newTab != selectedTab {
+                    GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
                     if newTab == .shorts {
                         previousTab = selectedTab
                         selectedTab = newTab
@@ -137,10 +154,16 @@ struct RootTabView: View {
                 !player.isVideoSheetPresented &&
                 !player.isMusicSheetPresented {
                 FloatingMiniPlayer()
-                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    .transition(.asymmetric(
+                        insertion: .scale(scale: 0.78).combined(with: .move(edge: .bottom)).combined(with: .opacity),
+                        removal: .scale(scale: 0.80).combined(with: .opacity)
+                    ))
             }
         }
-        .animation(.spring(response: 0.30, dampingFraction: 0.85), value: player.currentVideo?.id)
+        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: player.currentVideo?.id)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: player.isVideoSheetPresented)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: player.isMusicSheetPresented)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: selectedTab)
     }
 
     /// Clean 4-tab YouTube-inspired Liquid Glass navigation (no "+" button, no ads).

@@ -18,30 +18,46 @@ struct LibraryView: View {
     @State private var showProfileSwitcher = false
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
-                topBar
-                profileHeader
-                quickActionPills
-
-                if store.isIncognito {
-                    incognitoPausedCard
-                } else if !store.history.isEmpty {
-                    historyCarousel
-                }
-
-                librarySectionHeader
-
-                switch selectedFilter {
-                case .all:
-                    allLibraryRows
-                case .downloaded:
-                    downloadedRows
-                case .playlists:
-                    playlistRows
+        VStack(spacing: 0) {
+            if store.isIncognito {
+                GlowIncognitoBar {
+                    GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                        store.setIncognito(false)
+                    }
                 }
             }
-            .padding(.bottom, 110)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    topBar
+                    profileHeader
+                    quickActionPills
+
+                    if store.isIncognito {
+                        incognitoPausedCard
+                        incognitoDownloadsSection
+                    } else {
+                        if !store.history.isEmpty {
+                            historyCarousel
+                        }
+
+                        librarySectionHeader
+
+                        switch selectedFilter {
+                        case .all:
+                            allLibraryRows
+                        case .downloaded:
+                            downloadedRows
+                        case .playlists:
+                            playlistRows
+                        }
+                    }
+                }
+                .padding(.bottom, 110)
+                .animation(.spring(response: 0.32, dampingFraction: 0.84), value: store.isIncognito)
+            }
+            .glowProgressiveEdgeBlur(.top, enabled: store.settings.progressiveBlurEnabled)
         }
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showProfileSwitcher) {
@@ -193,7 +209,10 @@ struct LibraryView: View {
                 .buttonStyle(.plain)
 
                 Button {
-                    store.setIncognito(!store.isIncognito)
+                    GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                        store.setIncognito(!store.isIncognito)
+                    }
                 } label: {
                     Label(
                         store.isIncognito ? "Turn off Incognito" : "Turn on Incognito",
@@ -210,40 +229,62 @@ struct LibraryView: View {
                 }
                 .buttonStyle(.plain)
 
-                NavigationLink(value: AppRoute.subscriptions) {
-                    Label("Subscriptions", systemImage: "person.2")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(Color(.secondarySystemBackground), in: Capsule())
-                }
-                .buttonStyle(.plain)
+                if !store.isIncognito {
+                    NavigationLink(value: AppRoute.subscriptions) {
+                        Label("Subscriptions", systemImage: "person.2")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Color(.secondarySystemBackground), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
 
-                NavigationLink(value: AppRoute.tasteDashboard) {
-                    Label("Your Taste (\(neuro.state.totalInteractions))", systemImage: "sparkles")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(Color(.secondarySystemBackground), in: Capsule())
-                }
-                .buttonStyle(.plain)
+                    NavigationLink(value: AppRoute.tasteDashboard) {
+                        Label("Your Taste (\(neuro.state.totalInteractions))", systemImage: "sparkles")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Color(.secondarySystemBackground), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
 
-                Button {
-                    newPlaylistName = ""
-                    showNewPlaylistAlert = true
-                } label: {
-                    Label("New Playlist", systemImage: "plus")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(Color(.secondarySystemBackground), in: Capsule())
+                    Button {
+                        newPlaylistName = ""
+                        showNewPlaylistAlert = true
+                    } label: {
+                        Label("New Playlist", systemImage: "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Color(.secondarySystemBackground), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 14)
+        }
+    }
+
+    private var incognitoDownloadsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            NavigationLink(value: AppRoute.downloads) {
+                HStack(spacing: 4) {
+                    Text("Offline Downloads")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.primary)
+                    Image(systemName: "chevron.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+            }
+            .buttonStyle(.plain)
+
+            downloadedRows
         }
     }
 
@@ -278,7 +319,9 @@ struct LibraryView: View {
 
     private func historyCard(_ entry: HistoryEntry) -> some View {
         let video = entry.video
-        let progress = entry.completionRatio > 0.05 ? min(1.0, entry.completionRatio) : 0
+        let progress = (store.settings.showWatchProgressBars && entry.completionRatio > 0.05)
+            ? min(1.0, entry.completionRatio)
+            : 0
         return Button {
             player.playVideo(video)
         } label: {
@@ -334,6 +377,40 @@ struct LibraryView: View {
             }
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                player.playVideo(video)
+            } label: {
+                Label("Play", systemImage: "play.fill")
+            }
+
+            Button {
+                GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                store.toggleWatchLater(video)
+            } label: {
+                Label(
+                    store.isInWatchLater(video.id) ? "Remove from Watch later" : "Watch later",
+                    systemImage: store.isInWatchLater(video.id) ? "clock.badge.checkmark.fill" : "clock"
+                )
+            }
+
+            if !video.channelId.isEmpty {
+                NavigationLink(value: AppRoute.channel(video.channelId, video.channelName)) {
+                    Label("Open Channel", systemImage: "person.crop.circle")
+                }
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                    store.removeHistoryEntry(videoId: video.id)
+                }
+            } label: {
+                Label("Remove from watch history", systemImage: "trash")
+            }
+        }
     }
 
     // MARK: - Library Filter Section
@@ -525,6 +602,9 @@ struct LibraryCollectionView: View {
     let kind: LibraryCollectionKind
     @EnvironmentObject private var store: LocalStore
 
+    @State private var searchText: String = ""
+    @State private var showClearConfirmation: Bool = false
+
     private var title: String {
         switch kind {
         case .history: return "Watch History"
@@ -534,28 +614,93 @@ struct LibraryCollectionView: View {
         }
     }
 
+    private var filteredHistory: [HistoryEntry] {
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return store.history }
+        return store.history.filter { entry in
+            entry.video.title.localizedCaseInsensitiveContains(trimmed)
+                || store.resolvedChannelName(channelId: entry.video.channelId, current: entry.video.channelName)
+                    .localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
     var body: some View {
+        Group {
+            if kind == .history {
+                collectionList
+                    .searchable(
+                        text: $searchText,
+                        placement: .navigationBarDrawer(displayMode: .automatic),
+                        prompt: "Filter watch history"
+                    )
+            } else {
+                collectionList
+            }
+        }
+        .navigationTitle(title)
+        .toolbar {
+            if kind == .history && !store.history.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Clear All", role: .destructive) {
+                        showClearConfirmation = true
+                    }
+                }
+            }
+        }
+        .confirmationDialog(
+            "Clear Watch History?",
+            isPresented: $showClearConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Clear All History", role: .destructive) {
+                GlowHaptics.success(enabled: store.settings.hapticsEnabled)
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                    store.clearHistory()
+                    searchText = ""
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes all \(store.history.count) videos from your watch history on this profile.")
+        }
+    }
+
+    private var collectionList: some View {
         List {
             switch kind {
             case .history:
                 if store.history.isEmpty {
                     ContentUnavailableView("No History", systemImage: "clock")
+                        .listRowBackground(Color.clear)
+                } else if filteredHistory.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                        .listRowBackground(Color.clear)
                 } else {
-                    ForEach(store.history) { entry in
-                        CompactVideoRow(video: entry.video)
+                    ForEach(filteredHistory) { entry in
+                        historyRow(entry)
                     }
                 }
             case .favorites:
                 if store.favorites.isEmpty {
                     ContentUnavailableView("No Favorites", systemImage: "heart")
+                        .listRowBackground(Color.clear)
                 } else {
                     ForEach(store.favorites) { video in
                         CompactVideoRow(video: video)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                                    store.removeFavorite(videoId: video.id)
+                                } label: {
+                                    Label("Remove", systemImage: "trash")
+                                }
+                            }
                     }
                 }
             case .downloads:
                 if store.downloads.isEmpty {
                     ContentUnavailableView("No Offline Downloads", systemImage: "arrow.down.circle")
+                        .listRowBackground(Color.clear)
                 } else {
                     ForEach(store.downloads) { dl in
                         VStack(alignment: .leading, spacing: 4) {
@@ -564,8 +709,9 @@ struct LibraryCollectionView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
-                        .swipeActions {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button(role: .destructive) {
+                                GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                                 store.removeDownload(videoId: dl.video.id)
                             } label: {
                                 Label("Delete", systemImage: "trash")
@@ -576,22 +722,78 @@ struct LibraryCollectionView: View {
             case .shorts:
                 if store.bookmarkedShorts.isEmpty {
                     ContentUnavailableView("No Bookmarked Shorts", systemImage: "bookmark")
+                        .listRowBackground(Color.clear)
                 } else {
                     ForEach(store.bookmarkedShorts) { s in
                         CompactVideoRow(video: s)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                                    store.removeBookmarkedShort(videoId: s.id)
+                                } label: {
+                                    Label("Remove", systemImage: "trash")
+                                }
+                            }
                     }
                 }
             }
         }
         .listStyle(.plain)
-        .navigationTitle(title)
-        .toolbar {
-            if kind == .history && !store.history.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Clear", role: .destructive) {
-                        store.clearHistory()
-                    }
+        .glowProgressiveEdgeBlur(.top, enabled: store.settings.progressiveBlurEnabled)
+    }
+
+    private func historyRow(_ entry: HistoryEntry) -> some View {
+        let video = entry.video
+        return HStack(spacing: 8) {
+            CompactVideoRow(video: video)
+
+            Menu {
+                Button {
+                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                    store.toggleWatchLater(video)
+                } label: {
+                    Label(
+                        store.isInWatchLater(video.id) ? "Remove from Watch later" : "Save to Watch later",
+                        systemImage: store.isInWatchLater(video.id) ? "clock.badge.checkmark.fill" : "clock"
+                    )
                 }
+
+                Button {
+                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                    store.toggleFavorite(video)
+                } label: {
+                    Label(
+                        store.isFavorite(video.id) ? "Remove from Favorites" : "Save to Favorites",
+                        systemImage: store.isFavorite(video.id) ? "heart.slash" : "heart"
+                    )
+                }
+
+                Divider()
+
+                Button(role: .destructive) {
+                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                        store.removeHistoryEntry(videoId: video.id)
+                    }
+                } label: {
+                    Label("Remove from watch history", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("More actions for \(video.title)")
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button(role: .destructive) {
+                GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                store.removeHistoryEntry(videoId: video.id)
+            } label: {
+                Label("Remove", systemImage: "trash")
             }
         }
     }

@@ -574,6 +574,18 @@ struct ShortsView: View {
                                 .font(.title3.weight(.heavy))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
+                            if store.isIncognito {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "eyeglasses")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text("Incognito")
+                                        .font(.caption2.weight(.bold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.black.opacity(0.55), in: Capsule())
+                            }
                             Spacer(minLength: 8)
                             Button {
                                 controller.refresh(mainPlayer: player, store: store, neuro: neuro)
@@ -597,6 +609,7 @@ struct ShortsView: View {
                             .accessibilityLabel("Refresh Shorts")
 
                             Button {
+                                GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
                                 controller.toggleMute()
                             } label: {
                                 Image(systemName: controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
@@ -702,7 +715,8 @@ struct ShortsView: View {
                     if distance > pageSize.height * 0.25 { target -= 1 }
                     guard target != current, controller.shorts.indices.contains(target) else { return }
                     let targetID = controller.shorts[target].id
-                    withAnimation(.easeOut(duration: 0.24)) {
+                    GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                         controller.selectShort(id: targetID, mainPlayer: player, store: store, neuro: neuro)
                     }
                 }
@@ -784,6 +798,7 @@ private struct ShortCardView: View {
             Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) {
+                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                     if !store.isFavorite(short.id) {
                         store.toggleFavorite(short)
                         neuro.recordLike(video: short)
@@ -904,6 +919,7 @@ private struct ShortCardView: View {
                         tint: store.isFavorite(short.id) ? .red : .white,
                         accessibility: store.isFavorite(short.id) ? "Remove like" : "Like Short"
                     ) {
+                        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                         store.toggleFavorite(short)
                         neuro.recordLike(video: short)
                     }
@@ -913,6 +929,7 @@ private struct ShortCardView: View {
                         label: "Save",
                         accessibility: store.isShortBookmarked(short.id) ? "Remove bookmark" : "Bookmark Short"
                     ) {
+                        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
                         store.toggleShortBookmark(short)
                     }
 
@@ -950,6 +967,7 @@ private struct ShortCardView: View {
                         }
 
                         Button {
+                            GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
                             store.toggleShortBookmark(short)
                         } label: {
                             Label(
@@ -995,6 +1013,7 @@ private struct ShortCardView: View {
                         }
 
                         Button {
+                            GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
                             controller.toggleMute()
                         } label: {
                             Label(controller.isMuted ? "Unmute" : "Mute", systemImage: controller.isMuted ? "speaker.wave.2" : "speaker.slash")

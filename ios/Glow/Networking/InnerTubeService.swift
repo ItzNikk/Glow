@@ -422,8 +422,17 @@ actor InnerTubeService {
                 origin: YouTubeClientConfig.originYouTube,
                 body: body
             )
+            var bundle = InnerTubeParsers.parseSearchBundle(from: json, isMusic: filter == .music)
+            if filter == .shorts {
+                bundle = SearchResultsBundle(
+                    videos: [],
+                    channels: [],
+                    playlists: [],
+                    shorts: Self.normalizeShortsSearchItems(from: bundle)
+                )
+            }
             return (
-                InnerTubeParsers.parseSearchBundle(from: json, isMusic: filter == .music),
+                bundle,
                 InnerTubeParsers.parseFeedContinuationToken(from: json)
             )
         }
@@ -454,6 +463,8 @@ actor InnerTubeService {
         switch filter {
         case .videos:
             body["params"] = "EgIQAQ=="
+        case .shorts:
+            body["params"] = "EgIYAQ=="
         case .channels:
             body["params"] = "EgIQAg=="
         case .playlists:
@@ -468,10 +479,70 @@ actor InnerTubeService {
             origin: YouTubeClientConfig.originYouTube,
             body: body
         )
-        return (
-            InnerTubeParsers.parseSearchBundle(from: json, isMusic: filter == .music),
-            InnerTubeParsers.parseFeedContinuationToken(from: json)
-        )
+        var bundle = InnerTubeParsers.parseSearchBundle(from: json, isMusic: filter == .music)
+        var nextContinuation = InnerTubeParsers.parseFeedContinuationToken(from: json)
+
+        if filter == .shorts {
+            let normalizedShorts = Self.normalizeShortsSearchItems(from: bundle)
+            bundle = SearchResultsBundle(videos: [], channels: [], playlists: [], shorts: normalizedShorts)
+            if bundle.shorts.isEmpty {
+                do {
+                    let fallbackPage = try await fetchSearchPage(query: "\(query) #shorts", filter: .videos, continuation: nil)
+                    bundle.shorts = Self.normalizeShortsSearchItems(from: fallbackPage.bundle)
+                    if nextContinuation == nil {
+                        nextContinuation = fallbackPage.continuation
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Keep the empty Shorts result rather than discarding the completed request.
+                }
+            }
+        } else if filter == .all && bundle.videos.count < 4 {
+            do {
+                let fallbackPage = try await fetchSearchPage(query: query, filter: .videos, continuation: nil)
+                var seenVideoIDs = Set(bundle.videos.map(\.id))
+                for video in fallbackPage.bundle.videos where seenVideoIDs.insert(video.id).inserted {
+                    bundle.videos.append(video)
+                }
+                if bundle.shorts.isEmpty && !fallbackPage.bundle.shorts.isEmpty {
+                    bundle.shorts = fallbackPage.bundle.shorts
+                }
+                if nextContinuation == nil {
+                    nextContinuation = fallbackPage.continuation
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Keep the primary `.all` bundle if the fallback video search fails.
+            }
+        }
+
+        return (bundle, nextContinuation)
+    }
+
+    private static func normalizeShortsSearchItems(from bundle: SearchResultsBundle) -> [VideoItem] {
+        var seen = Set<String>()
+        var result: [VideoItem] = []
+
+        for item in bundle.shorts where item.id.count == 11 && seen.insert(item.id).inserted {
+            var copy = item
+            copy.isShort = true
+            result.append(copy)
+        }
+        for item in bundle.videos where item.isShort && item.id.count == 11 && seen.insert(item.id).inserted {
+            result.append(item)
+        }
+        if result.isEmpty {
+            for item in bundle.videos where (item.durationSeconds == 0 || item.durationSeconds <= 90)
+                && item.id.count == 11
+                && seen.insert(item.id).inserted {
+                var copy = item
+                copy.isShort = true
+                result.append(copy)
+            }
+        }
+        return result
     }
 
     // MARK: - Channel & Playlist

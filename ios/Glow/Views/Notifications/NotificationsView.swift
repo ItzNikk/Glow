@@ -79,6 +79,8 @@ struct NotificationsView: View {
             }
         }
         .listStyle(.plain)
+        .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
+        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: store.notifications.isEmpty)
         .navigationTitle("Notifications")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

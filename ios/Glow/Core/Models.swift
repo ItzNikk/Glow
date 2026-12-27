@@ -335,6 +335,7 @@ struct OfflineDownload: Identifiable, Hashable, Codable {
 enum SearchFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case videos = "Videos"
+    case shorts = "Shorts"
     case music = "Music"
     case channels = "Channels"
     case playlists = "Playlists"
@@ -346,6 +347,19 @@ struct SearchResultsBundle {
     var videos: [VideoItem]
     var channels: [ChannelInfo]
     var playlists: [PlaylistSummary]
+    var shorts: [VideoItem]
+
+    init(
+        videos: [VideoItem],
+        channels: [ChannelInfo],
+        playlists: [PlaylistSummary],
+        shorts: [VideoItem] = []
+    ) {
+        self.videos = videos
+        self.channels = channels
+        self.playlists = playlists
+        self.shorts = shorts
+    }
 }
 
 enum RepeatMode: String, Codable, CaseIterable {
@@ -550,8 +564,78 @@ enum ResumePlaybackMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum GlowDefaultTab: String, Codable, CaseIterable, Identifiable {
+    case home
+    case shorts
+    case music
+    case you
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .home: return "Home"
+        case .shorts: return "Shorts"
+        case .music: return "Music"
+        case .you: return "You"
+        }
+    }
+}
+
+enum FeedDensity: String, Codable, CaseIterable, Identifiable {
+    case comfortable
+    case compact
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .comfortable: return "Comfortable"
+        case .compact: return "Compact"
+        }
+    }
+}
+
+enum GlowAccentChoice: String, Codable, CaseIterable, Identifiable {
+    case theme
+    case red
+    case blue
+    case indigo
+    case purple
+    case teal
+    case green
+    case orange
+    case pink
+    case monochrome
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .theme: return "Match Theme"
+        case .red: return "Glow Red"
+        case .blue: return "Blue"
+        case .indigo: return "Indigo"
+        case .purple: return "Purple"
+        case .teal: return "Teal"
+        case .green: return "Green"
+        case .orange: return "Orange"
+        case .pink: return "Pink"
+        case .monochrome: return "Monochrome"
+        }
+    }
+}
+
 struct AppSettings: Codable, Equatable {
     var theme: GlowThemeID = .system
+    var accentChoice: GlowAccentChoice = .theme
+    var defaultTab: GlowDefaultTab = .home
+    var feedDensity: FeedDensity = .comfortable
+    var showShortsShelfOnHome: Bool = true
+    var showContinueWatchingOnHome: Bool = true
+    var showWatchProgressBars: Bool = true
+    var progressiveBlurEnabled: Bool = true
+    var hapticsEnabled: Bool = true
     var regionCode: String = Locale.current.region?.identifier ?? "US"
     var languageCode: String = Locale.current.language.languageCode?.identifier ?? "en"
     var sponsorBlockEnabled: Bool = true
@@ -581,7 +665,10 @@ struct AppSettings: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case theme, regionCode, languageCode, sponsorBlockEnabled, sponsorBlockActions
+        case theme, accentChoice, defaultTab, feedDensity
+        case showShortsShelfOnHome, showContinueWatchingOnHome, showWatchProgressBars
+        case progressiveBlurEnabled, hapticsEnabled
+        case regionCode, languageCode, sponsorBlockEnabled, sponsorBlockActions
         case deArrowEnabled, returnYouTubeDislikeEnabled, backgroundAudioEnabled, autoPiPEnabled
         case autoplayEnabled, defaultPlaybackSpeed, preferHLS, preferredQuality, resumePlaybackMode
         case faceIDLockEnabled, neuroEnabled, appleAIEnabled, subscriptionNotificationsEnabled
@@ -592,6 +679,14 @@ struct AppSettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         theme = try c.decodeIfPresent(GlowThemeID.self, forKey: .theme) ?? .system
+        accentChoice = try c.decodeIfPresent(GlowAccentChoice.self, forKey: .accentChoice) ?? .theme
+        defaultTab = try c.decodeIfPresent(GlowDefaultTab.self, forKey: .defaultTab) ?? .home
+        feedDensity = try c.decodeIfPresent(FeedDensity.self, forKey: .feedDensity) ?? .comfortable
+        showShortsShelfOnHome = try c.decodeIfPresent(Bool.self, forKey: .showShortsShelfOnHome) ?? true
+        showContinueWatchingOnHome = try c.decodeIfPresent(Bool.self, forKey: .showContinueWatchingOnHome) ?? true
+        showWatchProgressBars = try c.decodeIfPresent(Bool.self, forKey: .showWatchProgressBars) ?? true
+        progressiveBlurEnabled = try c.decodeIfPresent(Bool.self, forKey: .progressiveBlurEnabled) ?? true
+        hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? true
         regionCode = try c.decodeIfPresent(String.self, forKey: .regionCode) ?? (Locale.current.region?.identifier ?? "US")
         languageCode = try c.decodeIfPresent(String.self, forKey: .languageCode) ?? (Locale.current.language.languageCode?.identifier ?? "en")
         sponsorBlockEnabled = try c.decodeIfPresent(Bool.self, forKey: .sponsorBlockEnabled) ?? true

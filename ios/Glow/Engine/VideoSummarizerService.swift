@@ -53,9 +53,10 @@ actor VideoSummarizerService {
         description: String,
         chapters: [ChapterItem],
         topComments: [CommentItem] = [],
-        appleAIEnabled: Bool = true
+        appleAIEnabled: Bool = true,
+        preferredLanguage: String = "en"
     ) async -> VideoSummaryResult {
-        let segments = await fetchTranscriptSegments(videoId: video.id)
+        let segments = await fetchTranscriptSegments(videoId: video.id, preferredLanguage: preferredLanguage)
         let hasTranscript = !segments.isEmpty
 
         let contextText = buildFullContext(
@@ -135,9 +136,10 @@ actor VideoSummarizerService {
                 }.joined(separator: "\n")
 
                 let prompt = """
-                You are a concise, helpful video assistant like YouTube's Ask panel.
-                Answer ONLY using the video context below.
-                Whenever you reference a specific moment, section, step, or quote, include its exact timestamp in brackets like [1:42] or [12:05] so the viewer can tap to jump directly to it. Do not invent timestamps that do not appear in the context.
+                You are a concise, sharp YouTube-style video assistant.
+                Answer ONLY using the video context below. Be direct—do not start with filler like "Based on the video context", and do not repeat points.
+                Whenever you reference a specific moment, section, step, or quote, include its exact timestamp in brackets like [1:42] or [12:05] so the viewer can tap to jump directly to it. Never invent timestamps that do not appear in the context.
+                Keep your answer concise (2-5 short sentences or up to 5 tight bullet points). If the context does not answer the question, state that plainly in one sentence.
 
                 Video: \(videoTitle)
                 Full Video Context:
@@ -236,12 +238,19 @@ actor VideoSummarizerService {
     private func buildPromptSuggestions(video: VideoItem, chapters: [ChapterItem], hasTranscript: Bool) -> [String] {
         var prompts = [
             "Summarize key moments with timestamps",
-            "What is the main conclusion?"
+            "What are the main takeaways?"
         ]
-        if let midChapter = chapters.dropFirst().first {
-            prompts.append("What happens at \(GlowFormat.duration(midChapter.startSeconds))?")
-        } else if hasTranscript {
-            prompts.append("Explain this step by step")
+        if let featuredChapter = chapters.dropFirst().first ?? chapters.first {
+            let timestamp = GlowFormat.duration(featuredChapter.startSeconds)
+            let rawTitle = featuredChapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawTitle.isEmpty && rawTitle.count <= 26 {
+                prompts.append("What happens in \"\(rawTitle)\" (\(timestamp))?")
+            } else {
+                prompts.append("What happens at \(timestamp)?")
+            }
+        }
+        if hasTranscript {
+            prompts.append("Break this down step by step")
         }
         prompts.append("Is this worth watching? Give a quick verdict")
         return prompts
@@ -255,20 +264,24 @@ actor VideoSummarizerService {
             let model = SystemLanguageModel.default
             guard model.isAvailable else { return nil }
             let prompt = """
-            Summarize this entire YouTube video clearly and accurately from start to finish using the full context below.
-            Include exact inline timestamps in brackets like [0:45] or [4:18] for each key takeaway so the viewer can tap to jump straight to that moment. Only use timestamps that appear in the context.
+            Summarize this YouTube video sharply and accurately from start to finish using only the context below.
+            Rules:
+            - Do not repeat the same point across the summary and the bullets.
+            - Order bullets chronologically across the beginning, middle, and ending of the video.
+            - Include exact inline timestamps in brackets like [0:45] or [4:18] copied directly from the context. Never invent timestamps.
+            - Keep each bullet to one crisp, specific sentence.
 
             Video title: \(title)
             Full Context:
             \(String(context.prefix(11_000)))
 
             Format your response strictly as:
-            SUMMARY: <2-3 clear sentences covering the whole video>
-            - [M:SS] <key moment 1>
-            - [M:SS] <key moment 2>
-            - [M:SS] <key moment 3>
-            - [M:SS] <key moment 4>
-            - [M:SS] <key moment 5>
+            SUMMARY: <2 clear sentences stating the core premise and final conclusion>
+            - [M:SS] <distinct key moment 1>
+            - [M:SS] <distinct key moment 2>
+            - [M:SS] <distinct key moment 3>
+            - [M:SS] <distinct key moment 4>
+            - [M:SS] <distinct key moment 5>
             """
             do {
                 let fmSession = LanguageModelSession()
@@ -351,32 +364,120 @@ actor VideoSummarizerService {
         )
     }
 
+    private let answerStopWords: Set<String> = [
+        "the", "and", "for", "with", "that", "this", "from", "you", "your", "are", "was", "were",
+        "have", "has", "had", "not", "but", "what", "whats", "how", "why", "who", "when", "where",
+        "which", "does", "did", "can", "could", "would", "should", "will", "about", "into", "over",
+        "after", "before", "there", "their", "they", "them", "then", "than", "just", "very", "more",
+        "some", "any", "all", "video", "explain", "tell", "give", "mean", "talk", "say", "says",
+        "said", "like", "make", "made", "been", "also", "only", "much", "many"
+    ]
+
     private func keywordAnswer(question: String, context: String) -> String {
-        let qWords = Set(
-            question.lowercased()
-                .components(separatedBy: CharacterSet.alphanumerics.inverted)
-                .filter { $0.count >= 3 }
-        )
+        let rawQWords = question.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 3 }
+        let filteredQWords = rawQWords.filter { !answerStopWords.contains($0) }
+        let qTerms = Array(Set((filteredQWords.isEmpty ? rawQWords : filteredQWords).map(simpleStem)))
+
         let lines = context.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { $0.count >= 12 }
 
-        var scored: [(score: Int, line: String)] = []
-        for line in lines {
-            let lower = line.lowercased()
-            let hits = qWords.filter { lower.contains($0) }.count
-            if hits > 0 {
-                // Slightly prefer timestamped transcript/chapter lines.
-                let tsBonus = line.hasPrefix("[") ? 1 : 0
-                scored.append((hits + tsBonus, line))
+        guard !qTerms.isEmpty, !lines.isEmpty else {
+            return "I couldn't find an exact match for that in the video's transcript or description. Try asking about a specific topic or chapter."
+        }
+
+        var scored: [(index: Int, score: Double, line: String)] = []
+        for (idx, line) in lines.enumerated() {
+            // Skip bare section headings such as "Chapters:" or "Timestamped Transcript:".
+            if line.hasSuffix(":") && !line.hasPrefix("[") { continue }
+
+            let lineStems = line.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { $0.count >= 3 && !answerStopWords.contains($0) }
+                .map(simpleStem)
+            guard !lineStems.isEmpty else { continue }
+
+            var score = 0.0
+            var matchedTerms = 0
+            for qTerm in qTerms {
+                var exactHits = 0
+                var prefixHits = 0
+                for tok in lineStems {
+                    if tok == qTerm {
+                        exactHits += 1
+                    } else if qTerm.count >= 4 && tok.count >= 4 && (tok.hasPrefix(qTerm) || qTerm.hasPrefix(tok)) {
+                        prefixHits += 1
+                    }
+                }
+                if exactHits > 0 {
+                    matchedTerms += 1
+                    // Base match weight plus capped term-frequency (TF) bonus.
+                    score += 2.0 + (0.6 * Double(min(exactHits - 1, 2)))
+                } else if prefixHits > 0 {
+                    matchedTerms += 1
+                    score += 1.4 + (0.4 * Double(min(prefixHits - 1, 2)))
+                }
+            }
+
+            guard matchedTerms > 0 else { continue }
+            // Coverage bonus when multiple distinct query terms hit the same line.
+            score += Double(matchedTerms - 1) * 0.9
+            // Slightly prefer timestamped transcript/chapter lines.
+            if line.hasPrefix("[") { score += 1.0 }
+            scored.append((idx, score, line))
+        }
+
+        let ranked = scored.sorted {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.index < $1.index
+        }
+
+        var selected: [(index: Int, line: String)] = []
+        var usedIndices = Set<Int>()
+        for entry in ranked {
+            guard selected.count < 3 else { break }
+            if usedIndices.insert(entry.index).inserted {
+                selected.append((entry.index, entry.line))
             }
         }
 
-        let top = scored.sorted { $0.score > $1.score }.prefix(3).map(\.line)
-        if !top.isEmpty {
-            return top.joined(separator: "\n\n")
+        guard !selected.isEmpty else {
+            return "I couldn't find an exact match for that in the video's transcript or description. Try asking about a specific topic or chapter."
         }
-        return "I couldn't find an exact match for that in the video's transcript or description. Try asking about a specific topic or chapter."
+
+        // Include one adjacent context line right after the top hit when it adds continuation.
+        var output: [String] = []
+        let top = selected[0]
+        output.append(top.line)
+        let nextIdx = top.index + 1
+        if nextIdx < lines.count, !usedIndices.contains(nextIdx) {
+            let nextLine = lines[nextIdx]
+            let isHeader = nextLine.hasSuffix(":") && !nextLine.hasPrefix("[")
+            let bothTranscript = top.line.hasPrefix("[") && nextLine.hasPrefix("[")
+            if !isHeader && (bothTranscript || top.line.count < 220) && nextLine.count <= 280 {
+                usedIndices.insert(nextIdx)
+                output.append(nextLine)
+            }
+        }
+
+        for extra in selected.dropFirst() where output.count < 3 {
+            output.append(extra.line)
+        }
+        return output.joined(separator: "\n\n")
+    }
+
+    private func simpleStem(_ word: String) -> String {
+        if word.count > 4 && (word.hasSuffix("ies") || word.hasSuffix("ied")) {
+            return String(word.dropLast(3)) + "y"
+        }
+        for suffix in ["ations", "ation", "tions", "tion", "ments", "ment", "ness", "ings", "ing", "ers", "ed", "es", "ly", "s"] {
+            if word.hasSuffix(suffix), word.count - suffix.count >= 3 {
+                return String(word.dropLast(suffix.count))
+            }
+        }
+        return word
     }
 
     // MARK: - Timestamp Extraction Helper (for clickable UI links)
@@ -399,17 +500,23 @@ actor VideoSummarizerService {
 
     // MARK: - Multi-Client Timestamped Transcript Fetch
 
-    private func fetchTranscriptSegments(videoId: String) async -> [TranscriptSegment] {
+    private func fetchTranscriptSegments(videoId: String, preferredLanguage: String = "en") async -> [TranscriptSegment] {
         let clients: [YouTubeClientConfig] = [.web, .androidMobile, .iPadOS]
         for client in clients {
-            if let segs = await fetchCaptions(videoId: videoId, client: client), !segs.isEmpty {
+            if let segs = await fetchCaptions(videoId: videoId, client: client, preferredLanguage: preferredLanguage), !segs.isEmpty {
                 return mergeIntoReadableChunks(segs)
             }
         }
         return []
     }
 
-    private func fetchCaptions(videoId: String, client: YouTubeClientConfig) async -> [TranscriptSegment]? {
+    private func fetchCaptions(
+        videoId: String,
+        client: YouTubeClientConfig,
+        preferredLanguage: String = "en"
+    ) async -> [TranscriptSegment]? {
+        let normalizedPref = normalizeLanguageCode(preferredLanguage)
+        let basePref = normalizedPref.split(separator: "-").first.map(String.init) ?? "en"
         guard let url = URL(string: "\(YouTubeClientConfig.apiYouTube)player?prettyPrint=false") else {
             return nil
         }
@@ -420,7 +527,7 @@ actor VideoSummarizerService {
         request.setValue(client.clientId, forHTTPHeaderField: "X-YouTube-Client-Name")
         request.setValue(client.clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
         let body: [String: Any] = [
-            "context": client.contextDictionary(gl: "US", hl: "en", visitorData: nil),
+            "context": client.contextDictionary(gl: "US", hl: basePref, visitorData: nil),
             "videoId": videoId
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -436,12 +543,17 @@ actor VideoSummarizerService {
             return nil
         }
 
-        // Prefer manual English -> auto English -> any manual -> first track
-        let preferred = tracks.first(where: {
-            (($0["languageCode"] as? String) ?? "").hasPrefix("en") && (($0["kind"] as? String) != "asr")
-        })
-            ?? tracks.first(where: { (($0["languageCode"] as? String) ?? "").hasPrefix("en") })
-            ?? tracks.first(where: { ($0["kind"] as? String) != "asr" })
+        // Preference order:
+        // manual in preferredLanguage -> auto in preferredLanguage
+        // -> manual English -> auto English -> any manual -> first track
+        let isAuto: ([String: Any]) -> Bool = { (($0["kind"] as? String) ?? "").lowercased() == "asr" }
+        let codeOf: ([String: Any]) -> String = { (($0["languageCode"] as? String) ?? "").lowercased() }
+
+        let preferred = tracks.first(where: { matchesLanguage(codeOf($0), target: normalizedPref, base: basePref) && !isAuto($0) })
+            ?? tracks.first(where: { matchesLanguage(codeOf($0), target: normalizedPref, base: basePref) && isAuto($0) })
+            ?? tracks.first(where: { matchesLanguage(codeOf($0), target: "en", base: "en") && !isAuto($0) })
+            ?? tracks.first(where: { matchesLanguage(codeOf($0), target: "en", base: "en") && isAuto($0) })
+            ?? tracks.first(where: { !isAuto($0) })
             ?? tracks[0]
 
         guard let baseURLString = preferred["baseUrl"] as? String else { return nil }
@@ -510,29 +622,90 @@ actor VideoSummarizerService {
         return segments
     }
 
-    /// Groups rapid 2-second caption snippets into ~15s readable timestamped lines.
+    /// Groups rapid 2-second caption snippets into ~15s readable timestamped lines
+    /// while stripping rolling/repeated auto-ASR overlap phrases across adjacent segments.
     private func mergeIntoReadableChunks(_ raw: [TranscriptSegment]) -> [TranscriptSegment] {
         guard !raw.isEmpty else { return [] }
         var merged: [TranscriptSegment] = []
         var chunkStart = raw[0].startSeconds
         var buffer: [String] = []
         var charCount = 0
+        var previousSegmentNorm: [String] = []
+        var rollingTailNorm: [String] = []
 
         for seg in raw {
+            let curWords = seg.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            let curNorm = curWords.map(normalizeWordForOverlap)
+            let cleaned = stripOverlappingPrefix(
+                currentWords: curWords,
+                currentNorm: curNorm,
+                previousSegmentNorm: previousSegmentNorm,
+                rollingTailNorm: rollingTailNorm
+            )
+            previousSegmentNorm = curNorm
+            guard !cleaned.isEmpty else { continue }
+
+            let cleanedWords = cleaned.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            let cleanedNorm = cleanedWords.map(normalizeWordForOverlap)
+            rollingTailNorm.append(contentsOf: cleanedNorm)
+            if rollingTailNorm.count > 10 {
+                rollingTailNorm.removeFirst(rollingTailNorm.count - 10)
+            }
+
             let elapsed = seg.startSeconds - chunkStart
             if !buffer.isEmpty && (elapsed >= 15.0 || charCount >= 180) {
                 merged.append(TranscriptSegment(startSeconds: chunkStart, text: buffer.joined(separator: " ")))
                 chunkStart = seg.startSeconds
                 buffer = []
                 charCount = 0
+            } else if buffer.isEmpty {
+                chunkStart = seg.startSeconds
             }
-            buffer.append(seg.text)
-            charCount += seg.text.count + 1
+            buffer.append(cleaned)
+            charCount += cleaned.count + 1
         }
         if !buffer.isEmpty {
             merged.append(TranscriptSegment(startSeconds: chunkStart, text: buffer.joined(separator: " ")))
         }
         return merged
+    }
+
+    private func stripOverlappingPrefix(
+        currentWords: [String],
+        currentNorm: [String],
+        previousSegmentNorm: [String],
+        rollingTailNorm: [String]
+    ) -> String {
+        guard !currentWords.isEmpty else { return "" }
+        if !previousSegmentNorm.isEmpty && currentNorm == previousSegmentNorm {
+            return ""
+        }
+
+        let maxOverlap = min(6, rollingTailNorm.count, currentNorm.count)
+        if maxOverlap >= 2 {
+            for k in stride(from: maxOverlap, through: 2, by: -1) {
+                let tailSlice = rollingTailNorm[(rollingTailNorm.count - k)...]
+                let headSlice = currentNorm[0..<k]
+                if tailSlice.elementsEqual(headSlice) && tailSlice.allSatisfy({ !$0.isEmpty }) {
+                    return currentWords.dropFirst(k).joined(separator: " ")
+                }
+            }
+        }
+        return currentWords.joined(separator: " ")
+    }
+
+    private func normalizeWordForOverlap(_ word: String) -> String {
+        word.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+    }
+
+    private func normalizeLanguageCode(_ code: String) -> String {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.isEmpty ? "en" : trimmed
+    }
+
+    private func matchesLanguage(_ trackCode: String, target: String, base: String) -> Bool {
+        guard !trackCode.isEmpty else { return false }
+        return trackCode == target || trackCode == base || trackCode.hasPrefix(base + "-")
     }
 
     private func decodeEntities(_ input: String) -> String {

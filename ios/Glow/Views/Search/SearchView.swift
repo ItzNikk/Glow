@@ -1,32 +1,53 @@
 import SwiftUI
-import UIKit
 
 struct SearchView: View {
+    @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: LocalStore
     @EnvironmentObject private var neuro: GlowNeuroEngine
     @EnvironmentObject private var player: GlowPlayerManager
 
+    @FocusState private var isFieldFocused: Bool
+
     @State private var query: String = ""
     @State private var submittedQuery: String = ""
-    @State private var isSearchPresented: Bool = false
     @State private var didAutoFocus: Bool = false
     @State private var filter: SearchFilter = .all
     @State private var suggestions: [String] = []
-    @State private var results = SearchResultsBundle(videos: [], channels: [], playlists: [])
+    @State private var results = SearchResultsBundle(videos: [], channels: [], playlists: [], shorts: [])
     @State private var continuationToken: String?
     @State private var isLoading: Bool = false
     @State private var isLoadingMore: Bool = false
     @State private var errorMessage: String?
 
+    @State private var activeSearchID = UUID()
+    @State private var autoFocusTask: Task<Void, Never>?
     @State private var suggestionTask: Task<Void, Never>?
     @State private var searchTask: Task<Void, Never>?
+    @State private var loadMoreTask: Task<Void, Never>?
+
+    private var savedSearches: [String] {
+        store.isIncognito ? store.incognitoSearches : store.recentSearches
+    }
+
+    private var isResultsEmptyForFilter: Bool {
+        switch filter {
+        case .all:
+            return results.videos.isEmpty && results.shorts.isEmpty && results.channels.isEmpty && results.playlists.isEmpty
+        case .videos, .music:
+            return results.videos.isEmpty
+        case .shorts:
+            return results.shorts.isEmpty
+        case .channels:
+            return results.channels.isEmpty
+        case .playlists:
+            return results.playlists.isEmpty
+        }
+    }
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                filterBar
-
-                if !suggestions.isEmpty && submittedQuery.isEmpty && !query.isEmpty {
+                if !suggestions.isEmpty && submittedQuery.isEmpty && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     suggestionsList
                 } else if isLoading {
                     ProgressView("Searching…")
@@ -43,6 +64,7 @@ struct SearchView: View {
                         }
                         .glowGlassProminentButtonStyle()
                     }
+                    .padding(.top, 24)
                 } else if submittedQuery.isEmpty {
                     recentSearchesSection
                 } else {
@@ -51,55 +73,100 @@ struct SearchView: View {
             }
             .padding(.top, 8)
             .padding(.bottom, 110)
+            .animation(.easeOut(duration: 0.18), value: filter)
         }
         .scrollDismissesKeyboard(.interactively)
-        .navigationTitle("Search")
-        .searchable(
-            text: $query,
-            isPresented: $isSearchPresented,
-            placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "Videos, music, channels…"
-        )
+        .glowProgressiveEdgeBlur(.top, enabled: store.settings.progressiveBlurEnabled)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            searchHeader
+        }
+        .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             if !didAutoFocus {
                 didAutoFocus = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                    isSearchPresented = true
+                autoFocusTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    guard !Task.isCancelled else { return }
+                    isFieldFocused = true
                 }
             }
         }
         .onDisappear {
+            autoFocusTask?.cancel()
             suggestionTask?.cancel()
             searchTask?.cancel()
-        }
-        .onSubmit(of: .search) {
-            runSearch(query)
+            loadMoreTask?.cancel()
         }
         .onChange(of: query) { _, newValue in
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            suggestionTask?.cancel()
+            handleQueryChange(newValue)
+        }
+    }
 
-            if trimmed.isEmpty {
-                searchTask?.cancel()
-                submittedQuery = ""
-                suggestions = []
-                results = SearchResultsBundle(videos: [], channels: [], playlists: [])
-                continuationToken = nil
-                errorMessage = nil
-                isLoading = false
-            } else if trimmed != submittedQuery {
-                submittedQuery = ""
-                suggestionTask = Task {
-                    try? await Task.sleep(nanoseconds: 220_000_000)
-                    guard !Task.isCancelled,
-                          query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
-                          submittedQuery.isEmpty else { return }
-                    let fetched = await InnerTubeService.shared.searchSuggestions(query: trimmed)
-                    guard !Task.isCancelled,
-                          query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
-                          submittedQuery.isEmpty else { return }
-                    suggestions = fetched
+    // MARK: - Inline Search Header & Filter Bar
+
+    private var searchHeader: some View {
+        VStack(spacing: 0) {
+            if store.isIncognito {
+                GlowIncognitoBar(compact: true) {
+                    store.setIncognito(false)
                 }
+            }
+
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        isFieldFocused = false
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.backward")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Back")
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+
+                        TextField("Search YouTube & Music", text: $query)
+                            .focused($isFieldFocused)
+                            .submitLabel(.search)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .onSubmit {
+                                runSearch(query)
+                            }
+
+                        if !query.isEmpty {
+                            Button {
+                                clearSearch()
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear search")
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 40)
+                    .background(Color(.secondarySystemBackground), in: Capsule())
+                }
+                .padding(.horizontal, 10)
+
+                filterBar
+            }
+            .padding(.vertical, 8)
+            .background(.bar)
+            .overlay(alignment: .bottom) {
+                Divider()
             }
         }
     }
@@ -109,25 +176,29 @@ struct SearchView: View {
             HStack(spacing: 8) {
                 ForEach(SearchFilter.allCases) { item in
                     Button {
-                        filter = item
-                        let active = submittedQuery.isEmpty ? query : submittedQuery
-                        if !active.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            runSearch(active)
-                        }
+                        switchFilter(to: item)
                     } label: {
                         Text(item.rawValue)
                             .font(.subheadline.weight(.medium))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
                             .foregroundStyle(filter == item ? Color.white : Color.primary)
-                            .background(filter == item ? AnyShapeStyle(.tint) : AnyShapeStyle(Color(.secondarySystemBackground)), in: Capsule())
+                            .background(
+                                filter == item
+                                    ? AnyShapeStyle(.tint)
+                                    : AnyShapeStyle(Color(.secondarySystemBackground)),
+                                in: Capsule()
+                            )
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal)
+            .padding(.horizontal, 14)
         }
+        .animation(.easeOut(duration: 0.18), value: filter)
     }
+
+    // MARK: - Suggestions & Recent Searches
 
     private var suggestionsList: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -159,149 +230,93 @@ struct SearchView: View {
 
     private var recentSearchesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if store.recentSearches.isEmpty {
+            if savedSearches.isEmpty {
                 ContentUnavailableView(
-                    "Search YouTube & Music",
-                    systemImage: "magnifyingglass",
-                    description: Text("Ad-free, private, zero Google account required.")
+                    store.isIncognito ? "Incognito Search" : "Search YouTube & Music",
+                    systemImage: store.isIncognito ? "eyeglasses" : "magnifyingglass",
+                    description: Text(
+                        store.isIncognito
+                            ? "Searches stay in this session only and clear when Incognito turns off."
+                            : "Ad-free, private, zero Google account required."
+                    )
                 )
                 .padding(.top, 48)
             } else {
                 HStack {
-                    Text("Recent")
+                    Text(store.isIncognito ? "Session searches" : "Recent")
                         .font(.headline)
                     Spacer()
                     Button("Clear") {
-                        store.clearRecentSearches()
+                        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                        if store.isIncognito {
+                            store.clearIncognitoSearches()
+                        } else {
+                            store.clearRecentSearches()
+                        }
                     }
                     .font(.subheadline)
                 }
                 .padding(.horizontal)
 
-                ForEach(store.recentSearches, id: \.self) { item in
-                    Button {
-                        query = item
-                        runSearch(item)
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "clock.arrow.circlepath")
-                                .foregroundStyle(.secondary)
-                            Text(item)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer()
+                ForEach(savedSearches, id: \.self) { item in
+                    HStack(spacing: 0) {
+                        Button {
+                            query = item
+                            runSearch(item)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: store.isIncognito ? "eyeglasses" : "clock.arrow.circlepath")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 22)
+                                Text(item)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                            }
+                            .padding(.leading)
+                            .padding(.vertical, 11)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal)
-                        .padding(.vertical, 10)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+
+                        Button {
+                            deleteSavedSearch(item)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 42)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Remove \(item)")
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
     }
 
+    // MARK: - Results
+
     private var resultsList: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if results.videos.isEmpty && results.channels.isEmpty && results.playlists.isEmpty {
+        LazyVStack(alignment: .leading, spacing: 14) {
+            if isResultsEmptyForFilter {
                 ContentUnavailableView.search(text: submittedQuery)
+                    .padding(.top, 24)
             } else {
-                if !results.channels.isEmpty {
-                    ForEach(results.channels) { ch in
-                        NavigationLink(value: AppRoute.channel(ch.id, ch.name)) {
-                            HStack(spacing: 12) {
-                                ChannelAvatarView(
-                                    channelId: ch.id,
-                                    channelName: ch.name,
-                                    avatarURL: ch.avatarURL,
-                                    size: 52
-                                )
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(ch.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    if !ch.subscriberCountText.isEmpty {
-                                        Text(ch.subscriberCountText)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.horizontal)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                if !results.playlists.isEmpty {
-                    ForEach(results.playlists) { pl in
-                        NavigationLink(value: AppRoute.playlist(pl.id, pl.title)) {
-                            HStack(spacing: 12) {
-                                AsyncThumbView(url: URL(string: pl.thumbnailURL), cornerRadius: 10)
-                                    .frame(width: 96, height: 54)
-                                    .clipped()
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(pl.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(2)
-                                    Text([pl.author, pl.videoCountText].filter { !$0.isEmpty }.joined(separator: " • "))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                            }
-                            .padding(.horizontal)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                ForEach(Array(results.videos.enumerated()), id: \.element.id) { idx, video in
-                    Group {
-                        if filter == .music {
-                            Button {
-                                player.playMusic(video, inQueue: results.videos)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 10)
-                                        .frame(width: 56, height: 56)
-                                        .clipped()
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(video.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Text(video.channelName)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
-                                    Text(video.durationText)
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal)
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            VideoCardView(video: video)
-                                .padding(.horizontal)
-                        }
-                    }
-                    .onAppear {
-                        if idx >= max(0, results.videos.count - 3) {
-                            loadMoreIfNeeded()
-                        }
-                    }
+                switch filter {
+                case .all:
+                    allResultsContent
+                case .shorts:
+                    shortsGridSection(items: results.shorts)
+                case .videos:
+                    videosSection(isMusic: false)
+                case .music:
+                    videosSection(isMusic: true)
+                case .channels:
+                    channelsSection(items: results.channels, enablePagination: true)
+                case .playlists:
+                    playlistsSection(items: results.playlists, enablePagination: true)
                 }
 
                 if isLoadingMore {
@@ -313,21 +328,384 @@ struct SearchView: View {
         }
     }
 
+    @ViewBuilder
+    private var allResultsContent: some View {
+        if results.videos.isEmpty && results.shorts.isEmpty {
+            if !results.channels.isEmpty {
+                channelsSection(items: results.channels, enablePagination: true)
+            }
+            if !results.playlists.isEmpty {
+                playlistsSection(items: results.playlists, enablePagination: results.channels.isEmpty)
+            }
+        } else {
+            if let topChannel = results.channels.first {
+                VStack(alignment: .leading, spacing: 8) {
+                    channelRow(topChannel)
+                    if results.channels.count > 1 {
+                        seeAllPill("See all channels") {
+                            switchFilter(to: .channels)
+                        }
+                        .padding(.horizontal)
+                    }
+                }
+            }
+
+            if results.videos.count < 2 && !results.shorts.isEmpty {
+                shortsHorizontalShelf
+            }
+
+            ForEach(Array(results.videos.enumerated()), id: \.element.id) { idx, video in
+                VideoCardView(video: video, edgeToEdge: false)
+                    .padding(.horizontal)
+                    .onAppear {
+                        if idx >= max(0, results.videos.count - 3) {
+                            loadMoreIfNeeded()
+                        }
+                    }
+
+                if idx == 1 && !results.shorts.isEmpty {
+                    shortsHorizontalShelf
+                }
+
+                if idx == 3 && !results.playlists.isEmpty {
+                    interleavedPlaylistsSection
+                }
+            }
+
+            if results.videos.count < 4 && !results.playlists.isEmpty {
+                interleavedPlaylistsSection
+            }
+        }
+    }
+
+    private var shortsHorizontalShelf: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Shorts", systemImage: "play.square.stack.fill")
+                    .font(.headline.bold())
+                Spacer()
+                Button {
+                    switchFilter(to: .shorts)
+                } label: {
+                    Text("See all")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.red)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(results.shorts) { short in
+                        SearchShortTile(short: short, queue: results.shorts)
+                            .frame(width: 144, height: 224)
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func shortsGridSection(items: [VideoItem]) -> some View {
+        LazyVGrid(
+            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+            spacing: 12
+        ) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, short in
+                SearchShortTile(short: short, queue: items)
+                    .aspectRatio(9.0 / 14.0, contentMode: .fit)
+                    .onAppear {
+                        if idx >= max(0, items.count - 4) {
+                            loadMoreIfNeeded()
+                        }
+                    }
+            }
+        }
+        .padding(.horizontal)
+    }
+
+    private var interleavedPlaylistsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Playlists")
+                    .font(.headline.bold())
+                Spacer()
+                if results.playlists.count > 2 {
+                    seeAllPill("See all playlists") {
+                        switchFilter(to: .playlists)
+                    }
+                }
+            }
+            .padding(.horizontal)
+
+            ForEach(results.playlists.prefix(2)) { pl in
+                playlistRow(pl)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func videosSection(isMusic: Bool) -> some View {
+        ForEach(Array(results.videos.enumerated()), id: \.element.id) { idx, video in
+            Group {
+                if isMusic {
+                    musicRow(video)
+                } else {
+                    VideoCardView(video: video, edgeToEdge: false)
+                        .padding(.horizontal)
+                }
+            }
+            .onAppear {
+                if idx >= max(0, results.videos.count - 3) {
+                    loadMoreIfNeeded()
+                }
+            }
+        }
+    }
+
+    private func channelsSection(items: [ChannelInfo], enablePagination: Bool) -> some View {
+        ForEach(Array(items.enumerated()), id: \.element.id) { idx, ch in
+            channelRow(ch)
+                .onAppear {
+                    if enablePagination && idx >= max(0, items.count - 3) {
+                        loadMoreIfNeeded()
+                    }
+                }
+        }
+    }
+
+    private func playlistsSection(items: [PlaylistSummary], enablePagination: Bool) -> some View {
+        ForEach(Array(items.enumerated()), id: \.element.id) { idx, pl in
+            playlistRow(pl)
+                .onAppear {
+                    if enablePagination && idx >= max(0, items.count - 3) {
+                        loadMoreIfNeeded()
+                    }
+                }
+        }
+    }
+
+    private func channelRow(_ ch: ChannelInfo) -> some View {
+        NavigationLink(value: AppRoute.channel(ch.id, ch.name)) {
+            HStack(spacing: 12) {
+                ChannelAvatarView(
+                    channelId: ch.id,
+                    channelName: ch.name,
+                    avatarURL: ch.avatarURL,
+                    size: 52
+                )
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(ch.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if !ch.subscriberCountText.isEmpty {
+                        Text(ch.subscriberCountText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if !ch.handle.isEmpty && ch.handle != ch.subscriberCountText {
+                        Text(ch.handle)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func playlistRow(_ pl: PlaylistSummary) -> some View {
+        NavigationLink(value: AppRoute.playlist(pl.id, pl.title)) {
+            HStack(spacing: 12) {
+                AsyncThumbView(url: URL(string: pl.thumbnailURL), cornerRadius: 10, maxPixelSize: 480)
+                    .frame(width: 96, height: 54)
+                    .clipped()
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(pl.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text([pl.author, pl.videoCountText].filter { !$0.isEmpty }.joined(separator: " • "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func musicRow(_ video: VideoItem) -> some View {
+        Button {
+            player.playMusic(video, inQueue: results.videos)
+        } label: {
+            HStack(spacing: 12) {
+                AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 10, maxPixelSize: 240)
+                    .frame(width: 56, height: 56)
+                    .clipped()
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(video.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(video.channelName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Text(video.durationText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func seeAllPill(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.bold))
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color(.secondarySystemBackground), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Actions & Search Lifecycle
+
+    private func handleQueryChange(_ newValue: String) {
+        let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        suggestionTask?.cancel()
+
+        if trimmed.isEmpty {
+            searchTask?.cancel()
+            loadMoreTask?.cancel()
+            activeSearchID = UUID()
+            submittedQuery = ""
+            suggestions = []
+            results = SearchResultsBundle(videos: [], channels: [], playlists: [], shorts: [])
+            continuationToken = nil
+            errorMessage = nil
+            isLoading = false
+            isLoadingMore = false
+            return
+        }
+
+        // Ignore programmatic updates caused by tapping a suggestion/recent row or trailing whitespace.
+        if trimmed == submittedQuery {
+            return
+        }
+
+        // User is editing the query after a search: immediately unlock UI and debounce suggestions.
+        searchTask?.cancel()
+        loadMoreTask?.cancel()
+        activeSearchID = UUID()
+        isLoading = false
+        isLoadingMore = false
+        errorMessage = nil
+        submittedQuery = ""
+        continuationToken = nil
+
+        let requested = trimmed
+        suggestionTask = Task {
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled,
+                  query.trimmingCharacters(in: .whitespacesAndNewlines) == requested,
+                  submittedQuery.isEmpty else { return }
+            let fetched = await InnerTubeService.shared.searchSuggestions(query: requested)
+            guard !Task.isCancelled,
+                  query.trimmingCharacters(in: .whitespacesAndNewlines) == requested,
+                  submittedQuery.isEmpty else { return }
+            suggestions = fetched
+        }
+    }
+
+    private func switchFilter(to next: SearchFilter) {
+        if filter != next {
+            GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+            filter = next
+        }
+        let active = submittedQuery.isEmpty ? query : submittedQuery
+        if !active.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            runSearch(active)
+        }
+    }
+
+    private func clearSearch() {
+        autoFocusTask?.cancel()
+        suggestionTask?.cancel()
+        searchTask?.cancel()
+        loadMoreTask?.cancel()
+        activeSearchID = UUID()
+        query = ""
+        submittedQuery = ""
+        suggestions = []
+        results = SearchResultsBundle(videos: [], channels: [], playlists: [], shorts: [])
+        continuationToken = nil
+        errorMessage = nil
+        isLoading = false
+        isLoadingMore = false
+        isFieldFocused = true
+    }
+
+    private func deleteSavedSearch(_ item: String) {
+        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+        if store.isIncognito {
+            store.removeIncognitoSearch(item)
+        } else {
+            store.removeRecentSearch(item)
+        }
+    }
+
     private func runSearch(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        autoFocusTask?.cancel()
         suggestionTask?.cancel()
         searchTask?.cancel()
-        resignKeyboard()
+        loadMoreTask?.cancel()
+        isFieldFocused = false
 
+        let searchID = UUID()
+        activeSearchID = searchID
         submittedQuery = trimmed
         suggestions = []
         errorMessage = nil
         isLoading = true
         isLoadingMore = false
         continuationToken = nil
+
         store.addRecentSearch(trimmed)
-        neuro.recordSearch(query: trimmed)
+        if !store.isIncognito {
+            neuro.recordSearch(query: trimmed)
+        }
 
         let activeFilter = filter
         searchTask = Task {
@@ -337,14 +715,17 @@ struct SearchView: View {
                     filter: activeFilter,
                     continuation: nil
                 )
-                guard !Task.isCancelled, submittedQuery == trimmed, filter == activeFilter else { return }
+                guard !Task.isCancelled,
+                      activeSearchID == searchID,
+                      submittedQuery == trimmed,
+                      filter == activeFilter else { return }
                 results = page.bundle
                 continuationToken = page.continuation
                 isLoading = false
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, activeSearchID == searchID else { return }
                 if (error as NSError).code == NSURLErrorCancelled { return }
                 errorMessage = error.localizedDescription
                 isLoading = false
@@ -353,26 +734,112 @@ struct SearchView: View {
     }
 
     private func loadMoreIfNeeded() {
-        guard !isLoading, !isLoadingMore, let token = continuationToken, !token.isEmpty else { return }
+        guard !isLoading,
+              !isLoadingMore,
+              let token = continuationToken,
+              !token.isEmpty else { return }
+
+        let searchID = activeSearchID
         let activeQuery = submittedQuery
         let activeFilter = filter
         isLoadingMore = true
-        Task {
-            defer { isLoadingMore = false }
+
+        loadMoreTask?.cancel()
+        loadMoreTask = Task {
+            defer {
+                if activeSearchID == searchID {
+                    isLoadingMore = false
+                }
+            }
             guard let page = try? await InnerTubeService.shared.fetchSearchPage(
                 query: activeQuery,
                 filter: activeFilter,
                 continuation: token
-            ), submittedQuery == activeQuery, filter == activeFilter else { return }
+            ),
+                  !Task.isCancelled,
+                  activeSearchID == searchID,
+                  submittedQuery == activeQuery,
+                  filter == activeFilter else { return }
 
-            let existingIDs = Set(results.videos.map(\.id))
-            let newVideos = page.bundle.videos.filter { !existingIDs.contains($0.id) }
-            results.videos.append(contentsOf: newVideos)
-            continuationToken = page.continuation
+            var addedCount = 0
+
+            var existingVideoIDs = Set(results.videos.map(\.id))
+            let newVideos = page.bundle.videos.filter { existingVideoIDs.insert($0.id).inserted }
+            if !newVideos.isEmpty {
+                results.videos.append(contentsOf: newVideos)
+                addedCount += newVideos.count
+            }
+
+            var existingShortIDs = Set(results.shorts.map(\.id))
+            let newShorts = page.bundle.shorts.filter { existingShortIDs.insert($0.id).inserted }
+            if !newShorts.isEmpty {
+                results.shorts.append(contentsOf: newShorts)
+                addedCount += newShorts.count
+            }
+
+            var existingChannelIDs = Set(results.channels.map(\.id))
+            let newChannels = page.bundle.channels.filter { existingChannelIDs.insert($0.id).inserted }
+            if !newChannels.isEmpty {
+                results.channels.append(contentsOf: newChannels)
+                addedCount += newChannels.count
+            }
+
+            var existingPlaylistIDs = Set(results.playlists.map(\.id))
+            let newPlaylists = page.bundle.playlists.filter { existingPlaylistIDs.insert($0.id).inserted }
+            if !newPlaylists.isEmpty {
+                results.playlists.append(contentsOf: newPlaylists)
+                addedCount += newPlaylists.count
+            }
+
+            continuationToken = addedCount > 0 ? page.continuation : nil
         }
     }
+}
 
-    private func resignKeyboard() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+private struct SearchShortTile: View {
+    let short: VideoItem
+    let queue: [VideoItem]
+
+    @EnvironmentObject private var player: GlowPlayerManager
+
+    var body: some View {
+        Button {
+            player.openShort(short, inQueue: queue.isEmpty ? [short] : queue)
+        } label: {
+            Color.clear
+                .overlay(
+                    ZStack(alignment: .bottomLeading) {
+                        AsyncThumbView(url: short.highResThumbnailURL, cornerRadius: 0, maxPixelSize: 480)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+
+                        LinearGradient(
+                            colors: [.clear, .clear, Color.black.opacity(0.80)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(short.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+
+                            if !short.viewCountText.isEmpty {
+                                Text(short.viewCountText)
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.82))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(9)
+                        .frame(maxWidth: .infinity, alignment: .bottomLeading)
+                    }
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(short.title), Short")
     }
 }

@@ -156,7 +156,57 @@ struct SettingsView: View {
                         .tag(theme)
                     }
                 } label: {
-                    settingsLabel("Theme", icon: "paintpalette.fill", color: GlowPalette.forTheme(store.settings.theme).accent)
+                    settingsLabel("Theme", icon: "paintpalette.fill", color: GlowPalette.forTheme(store.settings.theme, accentChoice: store.settings.accentChoice).accent)
+                }
+
+                Picker(selection: $store.settings.accentChoice) {
+                    ForEach(GlowAccentChoice.allCases) { choice in
+                        HStack {
+                            Circle()
+                                .fill(choice.overrideColor ?? GlowPalette.forTheme(store.settings.theme).accent)
+                                .frame(width: 12, height: 12)
+                            Text(choice.displayName)
+                        }
+                        .tag(choice)
+                    }
+                } label: {
+                    settingsLabel("Accent Color", icon: "drop.fill", color: GlowPalette.forTheme(store.settings.theme, accentChoice: store.settings.accentChoice).accent)
+                }
+
+                Picker(selection: $store.settings.defaultTab) {
+                    ForEach(GlowDefaultTab.allCases) { tab in
+                        Text(tab.displayName).tag(tab)
+                    }
+                } label: {
+                    settingsLabel("Launch Tab", icon: "square.grid.2x2.fill", color: .indigo)
+                }
+
+                Picker(selection: $store.settings.feedDensity) {
+                    ForEach(FeedDensity.allCases) { density in
+                        Text(density.displayName).tag(density)
+                    }
+                } label: {
+                    settingsLabel("Feed Density", icon: "rectangle.grid.1x2.fill", color: .teal)
+                }
+
+                Toggle(isOn: $store.settings.showShortsShelfOnHome) {
+                    settingsLabel("Shorts Shelf on Home", icon: "play.square.stack.fill", color: .red)
+                }
+
+                Toggle(isOn: $store.settings.showContinueWatchingOnHome) {
+                    settingsLabel("Continue Watching Shelf", icon: "clock.fill", color: .orange)
+                }
+
+                Toggle(isOn: $store.settings.showWatchProgressBars) {
+                    settingsLabel("Watch Progress Bars", icon: "chart.bar.xaxis", color: .pink)
+                }
+
+                Toggle(isOn: $store.settings.progressiveBlurEnabled) {
+                    settingsLabel("Progressive Edge Blur", icon: "aqi.medium", color: .cyan)
+                }
+
+                Toggle(isOn: $store.settings.hapticsEnabled) {
+                    settingsLabel("Haptic Feedback", icon: "waveform", color: .purple)
                 }
 
                 Picker(selection: Binding(
@@ -302,6 +352,7 @@ struct SettingsView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         .navigationTitle("Settings")
         .sheet(isPresented: $showProfileSwitcher) {
             ProfileSwitcherSheet()

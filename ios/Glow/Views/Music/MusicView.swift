@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MusicView: View {
     @EnvironmentObject private var player: GlowPlayerManager
+    @EnvironmentObject private var store: LocalStore
 
     @State private var shelves: [(title: String, items: [VideoItem])] = []
     @State private var isLoading: Bool = false
@@ -68,7 +69,10 @@ struct MusicView: View {
             }
             .padding(.top, 8)
             .padding(.bottom, 100)
+            .animation(.spring(response: 0.32, dampingFraction: 0.84), value: isLoading)
+            .animation(.spring(response: 0.32, dampingFraction: 0.84), value: shelves.isEmpty)
         }
+        .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         .navigationTitle("Music")
         .refreshable {
             await loadMusic()

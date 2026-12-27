@@ -18,10 +18,15 @@ struct FloatingMiniPlayer: View {
         case left, right
     }
 
+    private static let motionSpring = Animation.spring(response: 0.32, dampingFraction: 0.84)
+
     @State private var corner: Corner = .bottomRight
     @State private var stashedEdge: StashEdge? = nil
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging: Bool = false
+    @State private var isAppeared: Bool = false
+    @State private var isDismissing: Bool = false
+    @State private var dismissTask: Task<Void, Never>? = nil
 
     private var cardWidth: CGFloat {
         player.isAudioMode ? 172 : 194
@@ -48,6 +53,8 @@ struct FloatingMiniPlayer: View {
                         x: edge == .left ? 16 : (geo.size.width - 16),
                         y: anchor.y
                     )
+                    .opacity(isAppeared ? 1 : 0)
+                    .scaleEffect(isAppeared ? 1 : 0.86)
                     .transition(.move(edge: edge == .left ? .leading : .trailing).combined(with: .opacity))
                     .gesture(
                         DragGesture(minimumDistance: 6)
@@ -55,7 +62,8 @@ struct FloatingMiniPlayer: View {
                                 let pulledInward = (edge == .left && value.translation.width > 24)
                                     || (edge == .right && value.translation.width < -24)
                                 if pulledInward {
-                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                                    withAnimation(Self.motionSpring) {
                                         stashedEdge = nil
                                     }
                                 }
@@ -65,15 +73,20 @@ struct FloatingMiniPlayer: View {
                 miniCard
                     .frame(width: cardWidth, height: cardHeight)
                     .position(x: anchor.x + dragOffset.width, y: anchor.y + dragOffset.height)
-                    .scaleEffect(isDragging ? 1.03 : 1.0)
+                    .scaleEffect(isDismissing ? 0.72 : (isAppeared ? (isDragging ? 1.03 : 1.0) : 0.86))
+                    .opacity(isDismissing ? 0 : (isAppeared ? 1 : 0))
+                    .animation(Self.motionSpring, value: player.isAudioMode)
                     .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.82), value: isDragging)
+                    .transition(.scale(scale: 0.86).combined(with: .opacity))
                     .gesture(
                         DragGesture(minimumDistance: 6)
                             .onChanged { value in
+                                guard !isDismissing else { return }
                                 isDragging = true
                                 dragOffset = value.translation
                             }
                             .onEnded { value in
+                                guard !isDismissing else { return }
                                 let endX = anchor.x + value.translation.width
                                 let endY = anchor.y + value.translation.height
                                 let predictedX = anchor.x + value.predictedEndTranslation.width
@@ -89,7 +102,8 @@ struct FloatingMiniPlayer: View {
                                 if stashLeft || stashRight {
                                     // Tuck safely into the screen edge WITHOUT ending playback!
                                     let targetEdge: StashEdge = stashLeft ? .left : .right
-                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                                    withAnimation(Self.motionSpring) {
                                         corner = targetEdge == .left
                                             ? (endY < geo.size.height / 2 ? .topLeft : .bottomLeft)
                                             : (endY < geo.size.height / 2 ? .topRight : .bottomRight)
@@ -97,14 +111,7 @@ struct FloatingMiniPlayer: View {
                                         dragOffset = .zero
                                     }
                                 } else if swipedDownPastBar {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                        dragOffset = CGSize(width: value.translation.width, height: 170)
-                                    }
-                                    Task { @MainActor in
-                                        try? await Task.sleep(nanoseconds: 180_000_000)
-                                        player.stop()
-                                        dragOffset = .zero
-                                    }
+                                    dismissMiniPlayer(slideOffset: CGSize(width: value.translation.width, height: 150))
                                 } else {
                                     let midX = geo.size.width / 2
                                     let midY = geo.size.height / 2
@@ -114,7 +121,8 @@ struct FloatingMiniPlayer: View {
                                     } else {
                                         target = endX < midX ? .bottomLeft : .bottomRight
                                     }
-                                    withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                                    withAnimation(Self.motionSpring) {
                                         corner = target
                                         dragOffset = .zero
                                     }
@@ -124,11 +132,50 @@ struct FloatingMiniPlayer: View {
             }
         }
         .ignoresSafeArea(.keyboard)
+        .onAppear {
+            isDismissing = false
+            withAnimation(Self.motionSpring) {
+                isAppeared = true
+            }
+        }
+        .onDisappear {
+            dismissTask?.cancel()
+            dismissTask = nil
+        }
+        .onChange(of: player.currentVideo?.id) { _, _ in
+            dismissTask?.cancel()
+            dismissTask = nil
+            isDismissing = false
+            dragOffset = .zero
+            withAnimation(Self.motionSpring) {
+                isAppeared = true
+            }
+        }
+    }
+
+    private func dismissMiniPlayer(slideOffset: CGSize? = nil) {
+        guard !isDismissing else { return }
+        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+        withAnimation(Self.motionSpring) {
+            isDismissing = true
+            if let slideOffset {
+                dragOffset = slideOffset
+            }
+        }
+        dismissTask?.cancel()
+        dismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            player.stop()
+            dragOffset = .zero
+            isDismissing = false
+        }
     }
 
     private func stashedTab(edge: StashEdge) -> some View {
         Button {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+            GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+            withAnimation(Self.motionSpring) {
                 stashedEdge = nil
             }
         } label: {
@@ -148,7 +195,7 @@ struct FloatingMiniPlayer: View {
             )
             .shadow(color: Color.black.opacity(0.35), radius: 8, x: 0, y: 4)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MiniPlayerPressStyle())
         .accessibilityLabel("Reopen mini player")
     }
 
@@ -201,6 +248,7 @@ struct FloatingMiniPlayer: View {
                         }
                     }
                 }
+                .transition(.opacity)
             } else {
                 VideoSurfaceView(
                     player: player.player,
@@ -213,10 +261,12 @@ struct FloatingMiniPlayer: View {
                 )
                 .frame(width: cardWidth, height: cardHeight)
                 .allowsHitTesting(false)
+                .transition(.opacity)
             }
 
             // Center circular translucent play/pause button
             Button {
+                GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                 player.togglePlayPause()
             } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
@@ -229,7 +279,7 @@ struct FloatingMiniPlayer: View {
                             .stroke(Color.white.opacity(0.22), lineWidth: 0.75)
                     )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MiniPlayerPressStyle())
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
 
             // Top-right circular close button
@@ -237,7 +287,7 @@ struct FloatingMiniPlayer: View {
                 HStack {
                     Spacer()
                     Button {
-                        player.stop()
+                        dismissMiniPlayer()
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10.5, weight: .bold))
@@ -245,7 +295,7 @@ struct FloatingMiniPlayer: View {
                             .frame(width: 24, height: 24)
                             .background(Color.black.opacity(0.62), in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MiniPlayerPressStyle())
                     .padding(6)
                     .accessibilityLabel("Close mini player")
                 }
@@ -277,6 +327,8 @@ struct FloatingMiniPlayer: View {
         .shadow(color: Color.black.opacity(0.42), radius: 14, x: 0, y: 6)
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onTapGesture {
+            guard !isDismissing else { return }
+            GlowHaptics.light(enabled: store.settings.hapticsEnabled)
             if player.isAudioMode {
                 player.isMusicSheetPresented = true
             } else {
@@ -285,5 +337,14 @@ struct FloatingMiniPlayer: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Mini player: \(player.currentVideo?.title ?? "")")
+    }
+}
+
+private struct MiniPlayerPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.90 : 1.0)
+            .opacity(configuration.isPressed ? 0.82 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.78), value: configuration.isPressed)
     }
 }

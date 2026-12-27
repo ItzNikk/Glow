@@ -38,6 +38,9 @@ struct VideoPlayerView: View {
             GeometryReader { geo in
                 let isLandscape = geo.size.width > geo.size.height
                 let showFull = isFullscreen || isLandscape
+                let clampedDrag = showFull ? 0 : max(0, dragOffsetY)
+                let dragScale = 1.0 - min(0.08, clampedDrag / 1600.0)
+                let dragCornerRadius = min(28, clampedDrag / 12.0)
 
                 VStack(spacing: 0) {
                     videoViewport(isFull: showFull, containerSize: geo.size)
@@ -110,11 +113,13 @@ struct VideoPlayerView: View {
                             .padding(.top, 12)
                             .padding(.bottom, 32)
                         }
+                        .glowProgressiveEdgeBlur(.top, enabled: store.settings.progressiveBlurEnabled)
                     }
                 }
-                .offset(y: max(0, dragOffsetY))
-                .animation(.interactiveSpring(), value: dragOffsetY)
                 .background(showFull ? Color.black : Color(.systemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: dragCornerRadius, style: .continuous))
+                .scaleEffect(dragScale, anchor: .center)
+                .offset(y: clampedDrag)
                 .statusBarHidden(showFull)
             }
             .toolbar(.hidden, for: .navigationBar)
@@ -196,6 +201,7 @@ struct VideoPlayerView: View {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
+                        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                         player.skipBy(-10)
                         showSeekFeedback("-10s")
                     }
@@ -212,6 +218,7 @@ struct VideoPlayerView: View {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
+                        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                         player.skipBy(10)
                         showSeekFeedback("+10s")
                     }
@@ -343,9 +350,10 @@ struct VideoPlayerView: View {
                     let edgeBackDone = value.startLocation.x < 34 && value.translation.width > 80
                     if value.translation.height > 110 || edgeBackDone {
                         // Dismiss into floating mini player while keeping AVPlayer alive.
+                        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                         dismiss()
                     }
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                         dragOffsetY = 0
                     }
                 }
@@ -371,6 +379,7 @@ struct VideoPlayerView: View {
                             isFullscreen = false
                             setOrientation(.portrait)
                         } else {
+                            GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                             dismiss()
                         }
                     } label: {
@@ -416,6 +425,7 @@ struct VideoPlayerView: View {
                 // Center transport controls
                 HStack(spacing: 38) {
                     Button {
+                        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                         player.skipBy(-10)
                         showSeekFeedback("-10s")
                         scheduleAutoHide()
@@ -428,6 +438,7 @@ struct VideoPlayerView: View {
                     }
 
                     Button {
+                        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                         player.togglePlayPause()
                         scheduleAutoHide()
                     } label: {
@@ -439,6 +450,7 @@ struct VideoPlayerView: View {
                     }
 
                     Button {
+                        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                         player.skipBy(10)
                         showSeekFeedback("+10s")
                         scheduleAutoHide()
@@ -614,6 +626,18 @@ struct VideoPlayerView: View {
                     Text("...more")
                         .fontWeight(.semibold)
                         .foregroundStyle(.primary)
+                    if store.isIncognito {
+                        HStack(spacing: 3) {
+                            Image(systemName: "eyeglasses")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("Incognito")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                    }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -670,6 +694,7 @@ struct VideoPlayerView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Button {
+                    GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
                     store.toggleFavorite(video)
                     neuro.recordLike(video: video)
                 } label: {
@@ -975,6 +1000,15 @@ private struct VideoSummarySheet: View {
     @EnvironmentObject private var store: LocalStore
     @Environment(\.dismiss) private var dismiss
 
+    private static let quickActions: [(label: String, icon: String, prompt: String)] = [
+        ("TL;DR", "bolt", "Give me a concise TL;DR summary of this video in 2-3 sentences."),
+        ("Key moments", "clock", "List the key moments in this video with exact timestamps in [M:SS] format."),
+        ("Takeaways", "checklist", "What are the main takeaways from this video? Include timestamps where relevant."),
+        ("Explain simply", "lightbulb", "Explain the core topic of this video in simple, easy-to-understand terms."),
+        ("Chapters", "list.bullet", "Break this video down into chapters or sections with exact [M:SS] timestamps."),
+        ("Pros & cons", "arrow.left.arrow.right", "What are the pros and cons, trade-offs, or caveats discussed in this video?")
+    ]
+
     @State private var result: VideoSummaryResult?
     @State private var messages: [SummaryChatMessage] = []
     @State private var isLoading = true
@@ -1023,6 +1057,34 @@ private struct VideoSummarySheet: View {
             .background(Color(.secondarySystemBackground))
 
             Divider()
+
+            // One-tap AI quick-action chips
+            if !isLoading && result != nil {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Self.quickActions, id: \.label) { action in
+                            Button {
+                                GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                                submitQuestion(action.prompt)
+                            } label: {
+                                Label(action.label, systemImage: action.icon)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(Color(.tertiarySystemBackground), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isAsking)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                }
+                .background(Color(.secondarySystemBackground))
+
+                Divider()
+            }
 
             // Solid chat transcript
             ScrollViewReader { proxy in

@@ -1,6 +1,7 @@
 import SwiftUI
+import UIKit
 
-// MARK: - Native iOS 26 Liquid Glass Helpers (with iOS 18-25 fallback)
+// MARK: - Native iOS 26 Liquid Glass & Progressive Scroll Edge Blur Helpers (with iOS 18-25 fallback)
 
 extension View {
     /// Applies real Liquid Glass on iOS 26+, falling back to system ultraThinMaterial on iOS 18-25.
@@ -53,6 +54,16 @@ extension View {
             .buttonBorderShape(.capsule)
     }
 
+    /// Uses Apple's native iOS 26+ progressive scroll edge blur (`scrollEdgeEffectStyle`).
+    @ViewBuilder
+    func glowProgressiveEdgeBlur(_ edges: Edge.Set = [.top, .bottom], enabled: Bool = true) -> some View {
+        if #available(iOS 26.0, *) {
+            self.scrollEdgeEffectStyle(enabled ? .soft : .hard, for: edges)
+        } else {
+            self
+        }
+    }
+
     @ViewBuilder
     func glowTabBarMinimize() -> some View {
         if #available(iOS 26.0, *) {
@@ -60,6 +71,65 @@ extension View {
         } else {
             self
         }
+    }
+}
+
+enum GlowHaptics {
+    @MainActor
+    static func light(enabled: Bool) {
+        guard enabled else { return }
+        let gen = UIImpactFeedbackGenerator(style: .light)
+        gen.impactOccurred()
+    }
+
+    @MainActor
+    static func selection(enabled: Bool) {
+        guard enabled else { return }
+        let gen = UISelectionFeedbackGenerator()
+        gen.selectionChanged()
+    }
+
+    @MainActor
+    static func success(enabled: Bool) {
+        guard enabled else { return }
+        let gen = UINotificationFeedbackGenerator()
+        gen.notificationOccurred(.success)
+    }
+}
+
+/// Shared YouTube-style persistent Incognito bar across Home, Search, Music & Library.
+struct GlowIncognitoBar: View {
+    var compact: Bool = false
+    let onTurnOff: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "eyeglasses")
+                .font((compact ? Font.caption : Font.subheadline).weight(.semibold))
+                .foregroundStyle(.white)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("You're incognito")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                if !compact {
+                    Text("History, searches & taste learning are paused")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            Button("Turn off", action: onTurnOff)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.18), in: Capsule())
+                .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, compact ? 7 : 10)
+        .background(Color.black.opacity(0.90))
     }
 }
 

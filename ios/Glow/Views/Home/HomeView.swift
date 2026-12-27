@@ -8,6 +8,7 @@ struct HomeView: View {
 
     private var isRegularWidth: Bool { sizeClass == .regular }
 
+    @Namespace private var tabUnderlineNS
     @State private var selectedCategory: HomeCategoryTab = .home
     @State private var videos: [VideoItem] = []
     @State private var shorts: [VideoItem] = []
@@ -33,19 +34,24 @@ struct HomeView: View {
             categoryTabBar
             Divider().opacity(0.25)
 
+            if store.isIncognito {
+                GlowIncognitoBar {
+                    GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                    store.setIncognito(false)
+                }
+            }
+
             ScrollViewReader { scrollProxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 20) {
+                    LazyVStack(alignment: .leading, spacing: store.settings.feedDensity == .compact ? 12 : 20) {
                         Color.clear
                             .frame(height: 0)
                             .id("home-top")
 
-                        if store.isIncognito {
-                        incognitoBanner
-                    } else if let offlineBannerMessage {
-                        offlineBanner(offlineBannerMessage)
-                            .padding(.top, 8)
-                    }
+                        if !store.isIncognito, let offlineBannerMessage {
+                            offlineBanner(offlineBannerMessage)
+                                .padding(.top, 8)
+                        }
 
                     if selectedCategory == .trending {
                         HStack(spacing: 10) {
@@ -100,7 +106,7 @@ struct HomeView: View {
                             .padding(.top, 8)
                     }
 
-                    if !store.isIncognito && !store.continueWatching.isEmpty && selectedCategory == .home {
+                    if !store.isIncognito && store.settings.showContinueWatchingOnHome && !store.continueWatching.isEmpty && selectedCategory == .home {
                         continueWatchingShelf
                     }
 
@@ -124,7 +130,20 @@ struct HomeView: View {
                         .padding(.horizontal, 14)
                     }
 
-                    if videos.isEmpty && isLoading {
+                    if selectedCategory == .subs && store.isIncognito {
+                        ContentUnavailableView {
+                            Label("Subscriptions Hidden", systemImage: "eyeglasses")
+                        } description: {
+                            Text("Turn off Incognito to browse uploads from your subscribed channels.")
+                        } actions: {
+                            Button("Turn off Incognito") {
+                                GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                                store.setIncognito(false)
+                            }
+                            .glowGlassProminentButtonStyle()
+                        }
+                        .padding(.vertical, 52)
+                    } else if videos.isEmpty && isLoading {
                         ForEach(0..<4, id: \.self) { _ in
                             SkeletonCardView(edgeToEdge: true)
                         }
@@ -151,12 +170,14 @@ struct HomeView: View {
                         if isRegularWidth {
                             LazyVGrid(
                                 columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)],
-                                spacing: 20
+                                spacing: store.settings.feedDensity == .compact ? 12 : 20
                             ) {
                                 ForEach(Array(videos.enumerated()), id: \.element.id) { idx, video in
                                     VideoCardView(video: video, edgeToEdge: false) {
                                         neuro.recordNotInterested(video: video)
-                                        HomeFeedCache.shared.removeVideoEverywhere(videoID: video.id)
+                                        if !store.isIncognito {
+                                            HomeFeedCache.shared.removeVideoEverywhere(videoID: video.id)
+                                        }
                                         withAnimation {
                                             videos.removeAll(where: { $0.id == video.id })
                                             subShelf.removeAll(where: { $0.id == video.id })
@@ -172,14 +193,16 @@ struct HomeView: View {
                             }
                             .padding(.horizontal, 16)
 
-                            if !shorts.isEmpty && selectedCategory == .home {
+                            if store.settings.showShortsShelfOnHome && !shorts.isEmpty && selectedCategory == .home {
                                 shortsGridShelf
                             }
                         } else {
                             ForEach(Array(videos.enumerated()), id: \.element.id) { idx, video in
                                 VideoCardView(video: video, edgeToEdge: true) {
                                     neuro.recordNotInterested(video: video)
-                                    HomeFeedCache.shared.removeVideoEverywhere(videoID: video.id)
+                                    if !store.isIncognito {
+                                        HomeFeedCache.shared.removeVideoEverywhere(videoID: video.id)
+                                    }
                                     withAnimation {
                                         videos.removeAll(where: { $0.id == video.id })
                                         subShelf.removeAll(where: { $0.id == video.id })
@@ -192,12 +215,12 @@ struct HomeView: View {
                                     }
                                 }
 
-                                if idx == 1 && (!shorts.isEmpty || isLoading) && selectedCategory == .home {
+                                if store.settings.showShortsShelfOnHome && idx == 1 && (!shorts.isEmpty || isLoading) && selectedCategory == .home {
                                     shortsGridShelf
                                 }
                             }
 
-                            if videos.count <= 1 && (!shorts.isEmpty || isLoading) && selectedCategory == .home {
+                            if store.settings.showShortsShelfOnHome && videos.count <= 1 && (!shorts.isEmpty || isLoading) && selectedCategory == .home {
                                 shortsGridShelf
                             }
                         }
@@ -233,6 +256,7 @@ struct HomeView: View {
                 }
                 .padding(.bottom, 110)
                 }
+                .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
                 .refreshable {
                     await refreshAsync()
                 }
@@ -275,35 +299,6 @@ struct HomeView: View {
             // Keep cache persisted; do not leak active paging requests.
             loadMoreTask?.cancel()
         }
-    }
-
-    private var incognitoBanner: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "eyeglasses")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("You're incognito")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
-                Text("Watch history, searches & taste learning are paused")
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.75))
-            }
-            Spacer()
-            Button("Turn off") {
-                store.setIncognito(false)
-            }
-            .font(.caption.weight(.bold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.white.opacity(0.18), in: Capsule())
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color.black.opacity(0.88))
     }
 
     // MARK: - YouTube-Style Top Bar
@@ -369,7 +364,10 @@ struct HomeView: View {
                     let isSelected = (selectedCategory == tab)
                     Button {
                         if selectedCategory != tab {
-                            selectedCategory = tab
+                            GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
+                                selectedCategory = tab
+                            }
                             restoreFromCache(for: tab)
                             startFeedLoad(resetExisting: videos.isEmpty)
                         }
@@ -378,9 +376,15 @@ struct HomeView: View {
                             Text(tab.rawValue)
                                 .font(.system(size: 15, weight: isSelected ? .bold : .medium))
                                 .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                            Rectangle()
-                                .fill(isSelected ? Color.red : Color.clear)
-                                .frame(height: 2.5)
+                            if isSelected {
+                                Rectangle()
+                                    .fill(Color.red)
+                                    .frame(height: 2.5)
+                                    .matchedGeometryEffect(id: "cat-underline", in: tabUnderlineNS)
+                            } else {
+                                Color.clear
+                                    .frame(height: 2.5)
+                            }
                         }
                     }
                     .buttonStyle(.plain)
@@ -548,14 +552,16 @@ struct HomeView: View {
                                     AsyncThumbView(url: entry.video.highResThumbnailURL, cornerRadius: 12, maxPixelSize: 480)
                                         .frame(width: 210, height: 118)
                                         .clipped()
-                                    GeometryReader { geo in
-                                        Rectangle()
-                                            .fill(Color.red)
-                                            .frame(width: geo.size.width * max(0.05, min(1, entry.completionRatio)), height: 3)
-                                            .frame(maxHeight: .infinity, alignment: .bottom)
+                                    if store.settings.showWatchProgressBars {
+                                        GeometryReader { geo in
+                                            Rectangle()
+                                                .fill(Color.red)
+                                                .frame(width: geo.size.width * max(0.05, min(1, entry.completionRatio)), height: 3)
+                                                .frame(maxHeight: .infinity, alignment: .bottom)
+                                        }
+                                        .frame(width: 210, height: 118)
+                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                     }
-                                    .frame(width: 210, height: 118)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 }
                                 Text(entry.video.title)
                                     .font(.caption.weight(.semibold))

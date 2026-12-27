@@ -111,16 +111,20 @@ enum InnerTubeParsers {
             "channelRenderer",
             "playlistRenderer",
             "musicResponsiveListItemRenderer",
-            "musicTwoRowItemRenderer"
+            "musicTwoRowItemRenderer",
+            "shortsLockupViewModel",
+            "reelItemRenderer"
         ]
         var seenVideoIds = Set<String>()
         var seenChannelIds = Set<String>()
         var seenPlaylistIds = Set<String>()
+        var seenShortIds = Set<String>()
         var videos: [VideoItem] = []
         var channels: [ChannelInfo] = []
         var playlists: [PlaylistSummary] = []
+        var shorts: [VideoItem] = []
 
-        for (key, obj) in collectObjects(in: json, matching: keys, limit: 220) {
+        for (key, obj) in collectObjects(in: json, matching: keys, limit: 450) {
             switch key {
             case "videoRenderer", "compactVideoRenderer":
                 if let item = parseVideoRenderer(obj), seenVideoIds.insert(item.id).inserted {
@@ -146,6 +150,14 @@ enum InnerTubeParsers {
                 if let song = parseMusicTwoRowItem(obj), seenVideoIds.insert(song.id).inserted {
                     videos.append(song)
                 }
+            case "shortsLockupViewModel":
+                if let short = parseShortsLockupViewModel(obj), seenShortIds.insert(short.id).inserted {
+                    shorts.append(short)
+                }
+            case "reelItemRenderer":
+                if let short = parseReelItemRenderer(obj), seenShortIds.insert(short.id).inserted {
+                    shorts.append(short)
+                }
             default:
                 break
             }
@@ -159,7 +171,7 @@ enum InnerTubeParsers {
             }
         }
 
-        return SearchResultsBundle(videos: videos, channels: channels, playlists: playlists)
+        return SearchResultsBundle(videos: videos, channels: channels, playlists: playlists, shorts: shorts)
     }
 
     static func parseVideos(from json: [String: Any], isMusic: Bool = false) -> [VideoItem] {
@@ -299,45 +311,50 @@ enum InnerTubeParsers {
         var shorts: [VideoItem] = []
         let keys: Set<String> = ["shortsLockupViewModel", "reelItemRenderer"]
         for (key, obj) in collectObjects(in: json, matching: keys, limit: 80) {
-            if key == "reelItemRenderer" {
-                guard let id = obj["videoId"] as? String, !id.isEmpty, seen.insert(id).inserted else { continue }
-                let title = text(from: obj["headline"])
-                let views = text(from: obj["viewCountText"])
-                let thumb = bestThumbnail(from: obj["thumbnail"], fallbackVideoId: id)
-                shorts.append(
-                    VideoItem(
-                        id: id,
-                        title: title.isEmpty ? "Short" : title,
-                        channelName: "",
-                        channelId: "",
-                        thumbnailURL: thumb,
-                        durationSeconds: 0,
-                        durationText: "SHORT",
-                        viewCountText: views,
-                        viewCount: GlowFormat.parseViewCount(views),
-                        isShort: true
-                    )
-                )
-            } else {
-                let videoId = firstString(in: obj, path: ["onTap", "innertubeCommand", "reelWatchEndpoint", "videoId"]) ?? ""
-                guard !videoId.isEmpty, seen.insert(videoId).inserted else { continue }
-                let title = firstString(in: obj, path: ["overlayMetadata", "primaryText", "content"]) ?? "Short"
-                let views = firstString(in: obj, path: ["overlayMetadata", "secondaryText", "content"]) ?? ""
-                let thumb = bestThumbnail(from: obj["thumbnail"], fallbackVideoId: videoId)
-                shorts.append(
-                    VideoItem(
-                        id: videoId,
-                        title: title,
-                        thumbnailURL: thumb,
-                        durationText: "SHORT",
-                        viewCountText: views,
-                        viewCount: GlowFormat.parseViewCount(views),
-                        isShort: true
-                    )
-                )
+            let parsed = key == "reelItemRenderer"
+                ? parseReelItemRenderer(obj)
+                : parseShortsLockupViewModel(obj)
+            if let short = parsed, seen.insert(short.id).inserted {
+                shorts.append(short)
             }
         }
         return shorts
+    }
+
+    private static func parseReelItemRenderer(_ obj: [String: Any]) -> VideoItem? {
+        guard let id = obj["videoId"] as? String, !id.isEmpty else { return nil }
+        let title = text(from: obj["headline"])
+        let views = text(from: obj["viewCountText"])
+        let thumb = bestThumbnail(from: obj["thumbnail"], fallbackVideoId: id)
+        return VideoItem(
+            id: id,
+            title: title.isEmpty ? "Short" : title,
+            channelName: "",
+            channelId: "",
+            thumbnailURL: thumb,
+            durationSeconds: 0,
+            durationText: "SHORT",
+            viewCountText: views,
+            viewCount: GlowFormat.parseViewCount(views),
+            isShort: true
+        )
+    }
+
+    private static func parseShortsLockupViewModel(_ obj: [String: Any]) -> VideoItem? {
+        let videoId = firstString(in: obj, path: ["onTap", "innertubeCommand", "reelWatchEndpoint", "videoId"]) ?? ""
+        guard !videoId.isEmpty else { return nil }
+        let title = firstString(in: obj, path: ["overlayMetadata", "primaryText", "content"]) ?? "Short"
+        let views = firstString(in: obj, path: ["overlayMetadata", "secondaryText", "content"]) ?? ""
+        let thumb = bestThumbnail(from: obj["thumbnail"], fallbackVideoId: videoId)
+        return VideoItem(
+            id: videoId,
+            title: title,
+            thumbnailURL: thumb,
+            durationText: "SHORT",
+            viewCountText: views,
+            viewCount: GlowFormat.parseViewCount(views),
+            isShort: true
+        )
     }
 
     // MARK: - Music Parsers

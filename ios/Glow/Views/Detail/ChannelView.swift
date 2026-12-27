@@ -106,7 +106,12 @@ struct ChannelView: View {
                 }
             }
             .padding(.bottom, 100)
+            .animation(.spring(response: 0.32, dampingFraction: 0.84), value: tab)
+            .animation(.spring(response: 0.32, dampingFraction: 0.84), value: isLoading)
+            .animation(.spring(response: 0.32, dampingFraction: 0.84), value: isLoadingShorts)
+            .animation(.spring(response: 0.32, dampingFraction: 0.84), value: isLoadingPlaylists)
         }
+        .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         .navigationTitle(data?.info.name ?? fallbackName)
         .navigationBarTitleDisplayMode(.inline)
         .task {
@@ -150,6 +155,7 @@ struct ChannelView: View {
                 Spacer()
                 let subscribed = store.isSubscribed(info.id)
                 Button {
+                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                     store.toggleSubscription(info)
                 } label: {
                     Text(subscribed ? "Subscribed" : "Subscribe")

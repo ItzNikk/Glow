@@ -59,8 +59,22 @@ struct PlaylistView: View {
             if isLoading && items.isEmpty {
                 ProgressView("Loading playlist…")
                     .frame(maxWidth: .infinity)
+                    .padding(.vertical, 40)
+                    .listRowBackground(Color.clear)
             } else if let errorMessage, items.isEmpty {
-                Text(errorMessage).foregroundStyle(.secondary)
+                ContentUnavailableView(
+                    "Couldn't Load Playlist",
+                    systemImage: "exclamationmark.triangle",
+                    description: Text(errorMessage)
+                )
+                .listRowBackground(Color.clear)
+            } else if items.isEmpty {
+                ContentUnavailableView(
+                    "Empty Playlist",
+                    systemImage: "music.note.list",
+                    description: Text("Add videos to this playlist to watch them here.")
+                )
+                .listRowBackground(Color.clear)
             } else {
                 ForEach(items) { item in
                     CompactVideoRow(video: item)
@@ -78,6 +92,9 @@ struct PlaylistView: View {
             }
         }
         .listStyle(.plain)
+        .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
+        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: isLoading)
+        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: items.isEmpty)
         .navigationTitle(titleText)
         .toolbar {
             if localPlaylistId != nil {

@@ -16,7 +16,7 @@ struct GlowApp: App {
 
     var body: some Scene {
         WindowGroup {
-            let palette = GlowPalette.forTheme(store.settings.theme)
+            let palette = GlowPalette.forTheme(store.settings.theme, accentChoice: store.settings.accentChoice)
             RootTabView()
                 .environmentObject(store)
                 .environmentObject(player)
