@@ -369,7 +369,18 @@ final class ShortsFeedController: ObservableObject {
         let options: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": option.userAgent]]
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 2.0
+        // Use system-optimal buffering (0) and uncapped peak bitrate on Auto so HLS selects
+        // crisp full-resolution vertical video (1080p+) instead of locking onto a low ABR rung.
+        item.preferredForwardBufferDuration = 0
+        let cap = LocalStore.shared.settings.preferredQuality
+        if cap == .auto || cap == .audioOnly {
+            item.preferredMaximumResolution = .zero
+            item.preferredPeakBitRate = 0
+        } else {
+            let maxEdge = max(cap.maxResolution.width, cap.maxResolution.height)
+            item.preferredMaximumResolution = CGSize(width: maxEdge, height: maxEdge)
+            item.preferredPeakBitRate = cap.peakBitRate
+        }
 
         sizeObservation = item.observe(\.presentationSize, options: [.new, .initial]) { [weak self] observed, _ in
             Task { @MainActor in
@@ -412,7 +423,7 @@ final class ShortsFeedController: ObservableObject {
                         self.markVideoReady()
                     }
                     self.player.isMuted = self.isMuted
-                    self.player.playImmediately(atRate: 1.0)
+                    self.player.play()
                     self.isPlaying = true
 
                     // Safety net: if no frame renders within 3.2s, try the next client/format automatically.
@@ -749,7 +760,7 @@ struct ShortsView: View {
                     guard target != current, controller.shorts.indices.contains(target) else { return }
                     let targetID = controller.shorts[target].id
                     GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    withAnimation(.easeOut(duration: 0.22)) {
                         controller.selectShort(id: targetID, mainPlayer: player, store: store, neuro: neuro)
                     }
                 }
@@ -804,7 +815,7 @@ private struct ShortCardView: View {
             }
 
             // Thumbnail sits ABOVE the live player layer and fades away the instant the first frame renders.
-            AsyncThumbView(url: short.highResThumbnailURL, contentMode: .fill, cornerRadius: 0, maxPixelSize: 720)
+            AsyncThumbView(url: short.highResThumbnailURL, contentMode: .fill, cornerRadius: 0, maxPixelSize: 1080)
                 .frame(width: viewportSize.width, height: viewportSize.height)
                 .background(Color.black)
                 .clipped()
@@ -1238,6 +1249,8 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
         var onRestoreFromPiP: () -> Void
         private var pipController: AVPictureInPictureController?
         private var readyObservation: NSKeyValueObservation?
+        private var resignObserver: NSObjectProtocol?
+        private var autoPiPEnabled: Bool
         private(set) var isPiPActive: Bool = false
 
         init(
@@ -1248,6 +1261,7 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
             onRestoreFromPiP: @escaping () -> Void
         ) {
             self.playerLayer = AVPlayerLayer(player: player)
+            self.autoPiPEnabled = autoPiPEnabled
             self.onReadyForDisplay = onReadyForDisplay
             self.onPiPStateChange = onPiPStateChange
             self.onRestoreFromPiP = onRestoreFromPiP
@@ -1259,11 +1273,28 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
             layer.addSublayer(playerLayer)
 
             if AVPictureInPictureController.isPictureInPictureSupported() {
-                let pip = AVPictureInPictureController(playerLayer: playerLayer)
-                pip?.delegate = self
-                pip?.requiresLinearPlayback = false
-                pip?.canStartPictureInPictureAutomaticallyFromInline = autoPiPEnabled
+                let source = AVPictureInPictureController.ContentSource(playerLayer: playerLayer)
+                let pip = AVPictureInPictureController(contentSource: source)
+                pip.delegate = self
+                pip.requiresLinearPlayback = false
+                pip.canStartPictureInPictureAutomaticallyFromInline = autoPiPEnabled
                 self.pipController = pip
+            }
+
+            resignObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self,
+                      self.autoPiPEnabled,
+                      let pip = self.pipController,
+                      !pip.isPictureInPictureActive,
+                      pip.isPictureInPicturePossible,
+                      let activePlayer = self.playerLayer.player,
+                      activePlayer.rate > 0,
+                      self.window != nil else { return }
+                pip.startPictureInPicture()
             }
 
             readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new, .initial]) { [weak self] layer, _ in
@@ -1273,6 +1304,10 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
                     }
                 }
             }
+        }
+
+        deinit {
+            invalidate()
         }
 
         required init?(coder: NSCoder) {
@@ -1288,6 +1323,7 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
         }
 
         func setAutoPiPEnabled(_ enabled: Bool) {
+            autoPiPEnabled = enabled
             guard let pip = pipController else { return }
             if pip.canStartPictureInPictureAutomaticallyFromInline != enabled {
                 pip.canStartPictureInPictureAutomaticallyFromInline = enabled
@@ -1306,6 +1342,10 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
         func invalidate() {
             readyObservation?.invalidate()
             readyObservation = nil
+            if let resignObserver {
+                NotificationCenter.default.removeObserver(resignObserver)
+                self.resignObserver = nil
+            }
         }
 
         // MARK: - AVPictureInPictureControllerDelegate

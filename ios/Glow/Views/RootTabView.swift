@@ -31,9 +31,9 @@ struct RootTabView: View {
     var body: some View {
         ZStack {
             tabContent
-                .scaleEffect(showShortOverlay && shortOverlayExpanded ? 0.94 : 1.0)
+                .scaleEffect(showShortOverlay && shortOverlayExpanded ? 0.985 : 1.0)
                 .opacity(store.settings.faceIDLockEnabled && !isUnlocked ? 0 : 1)
-                .animation(.spring(response: 0.34, dampingFraction: 0.88), value: shortOverlayExpanded)
+                .animation(.easeOut(duration: 0.22), value: shortOverlayExpanded)
 
             if showShortOverlay {
                 shortsHeroOverlay
@@ -127,7 +127,7 @@ struct RootTabView: View {
                 if !shortsController.isPiPActive {
                     shortsController.pause()
                 }
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                withAnimation(.easeOut(duration: 0.20)) {
                     selectedTab = previousTab == .shorts ? .home : previousTab
                 }
             }
@@ -180,15 +180,15 @@ struct RootTabView: View {
                 !player.isMusicSheetPresented {
                 FloatingMiniPlayer()
                     .transition(.asymmetric(
-                        insertion: .scale(scale: 0.78).combined(with: .move(edge: .bottom)).combined(with: .opacity),
-                        removal: .scale(scale: 0.80).combined(with: .opacity)
+                        insertion: .scale(scale: 0.92).combined(with: .opacity),
+                        removal: .scale(scale: 0.94).combined(with: .opacity)
                     ))
             }
         }
-        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: player.currentVideo?.id)
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: player.isVideoSheetPresented)
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: player.isMusicSheetPresented)
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: selectedTab)
+        .animation(.easeOut(duration: 0.20), value: player.currentVideo?.id)
+        .animation(.easeOut(duration: 0.20), value: player.isVideoSheetPresented)
+        .animation(.easeOut(duration: 0.20), value: player.isMusicSheetPresented)
+        .animation(.easeOut(duration: 0.18), value: selectedTab)
     }
 
     /// Clean 4-tab YouTube-inspired Liquid Glass navigation (no "+" button, no ads).
@@ -242,8 +242,8 @@ struct RootTabView: View {
             let targetCenter = shortOverlayExpanded
                 ? CGPoint(x: fullW / 2 + shortOverlayDragOffset.width, y: fullH / 2 + max(-20, shortOverlayDragOffset.height))
                 : CGPoint(x: source.midX, y: source.midY)
-            let cornerR: CGFloat = shortOverlayExpanded ? (dragMag * 28.0) : 16.0
-            let backdropAlpha: Double = shortOverlayExpanded ? max(0.0, 0.72 * (1.0 - Double(dragMag) * 0.9)) : 0.0
+            let cornerR: CGFloat = shortOverlayExpanded ? (dragMag * 22.0) : 12.0
+            let backdropAlpha: Double = shortOverlayExpanded ? max(0.0, 0.60 * (1.0 - Double(dragMag) * 0.9)) : 0.0
 
             ZStack {
                 Color.black
@@ -281,7 +281,7 @@ struct RootTabView: View {
                             if value.translation.width > fullW * 0.24 || value.predictedEndTranslation.width > fullW * 0.42 {
                                 dismissShortsHeroOverlay(pausePlayback: !shortsController.isPiPActive)
                             } else {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                withAnimation(.easeOut(duration: 0.20)) {
                                     shortOverlayDragOffset = .zero
                                 }
                             }
@@ -299,7 +299,7 @@ struct RootTabView: View {
         shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
         showShortOverlay = true
         DispatchQueue.main.async {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            withAnimation(.easeOut(duration: 0.22)) {
                 shortOverlayExpanded = true
             }
         }
@@ -309,12 +309,12 @@ struct RootTabView: View {
         if pausePlayback {
             shortsController.pause()
         }
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+        withAnimation(.easeInOut(duration: 0.18)) {
             shortOverlayExpanded = false
             shortOverlayDragOffset = .zero
         }
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 290_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
             if !shortOverlayExpanded {
                 showShortOverlay = false
                 shortOverlaySourceFrame = nil

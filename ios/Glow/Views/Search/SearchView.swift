@@ -312,34 +312,33 @@ struct SearchView: View {
         }
     }
 
-    // MARK: - Results
+    // MARK: - Results (rendered directly inside the outer LazyVStack for true virtualization!)
 
+    @ViewBuilder
     private var resultsList: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if isResultsEmptyForFilter {
-                ContentUnavailableView.search(text: submittedQuery)
-                    .padding(.top, 24)
-            } else {
-                switch filter {
-                case .all:
-                    allResultsContent
-                case .shorts:
-                    shortsGridSection(items: results.shorts)
-                case .videos:
-                    videosSection(isMusic: false)
-                case .music:
-                    videosSection(isMusic: true)
-                case .channels:
-                    channelsSection(items: results.channels, enablePagination: true)
-                case .playlists:
-                    playlistsSection(items: results.playlists, enablePagination: true)
-                }
+        if isResultsEmptyForFilter {
+            ContentUnavailableView.search(text: submittedQuery)
+                .padding(.top, 24)
+        } else {
+            switch filter {
+            case .all:
+                allResultsContent
+            case .shorts:
+                shortsGridSection(items: results.shorts)
+            case .videos:
+                videosSection(isMusic: false)
+            case .music:
+                videosSection(isMusic: true)
+            case .channels:
+                channelsSection(items: results.channels, enablePagination: true)
+            case .playlists:
+                playlistsSection(items: results.playlists, enablePagination: true)
+            }
 
-                if isLoadingMore {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                }
+            if isLoadingMore {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
             }
         }
     }
@@ -374,6 +373,7 @@ struct SearchView: View {
                 VideoCardView(video: video, edgeToEdge: false)
                     .padding(.horizontal)
                     .onAppear {
+                        prefetchUpcoming(from: idx)
                         if idx >= max(0, results.videos.count - 3) {
                             loadMoreIfNeeded()
                         }
@@ -412,7 +412,7 @@ struct SearchView: View {
             .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+                LazyHStack(spacing: 10) {
                     ForEach(results.shorts) { short in
                         SearchShortTile(short: short, queue: results.shorts)
                             .frame(width: 144, height: 224)
@@ -474,10 +474,22 @@ struct SearchView: View {
                 }
             }
             .onAppear {
+                prefetchUpcoming(from: idx)
                 if idx >= max(0, results.videos.count - 3) {
                     loadMoreIfNeeded()
                 }
             }
+        }
+    }
+
+    private func prefetchUpcoming(from index: Int) {
+        let start = index + 1
+        guard start < results.videos.count else { return }
+        let end = min(results.videos.count, start + 3)
+        let urls = results.videos[start..<end].compactMap(\.highResThumbnailURL)
+        guard !urls.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            await GlowImageLoader.shared.prefetch(urls: urls, maxPixelSize: 640)
         }
     }
 
@@ -828,15 +840,13 @@ private struct SearchShortTile: View {
                 )
             } label: {
                 ZStack(alignment: .bottomLeading) {
-                    AsyncThumbView(url: short.highResThumbnailURL, cornerRadius: 0, maxPixelSize: 480)
+                    AsyncThumbView(url: short.highResThumbnailURL, cornerRadius: 0, maxPixelSize: 360)
                         .frame(width: cardGeo.size.width, height: cardGeo.size.height)
                         .clipped()
 
-                    LinearGradient(
-                        colors: [.clear, .clear, Color.black.opacity(0.80)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+                    Color.black.opacity(0.45)
+                        .frame(height: 68)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(short.title)

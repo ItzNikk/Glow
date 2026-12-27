@@ -417,6 +417,10 @@ final class GlowPlayerManager: ObservableObject {
             }
         }
 
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+        try? session.setActive(true)
+
         player.replaceCurrentItem(with: item)
         player.play()
         player.rate = Float(playbackSpeed)

@@ -749,9 +749,11 @@ actor InnerTubeService {
         let hl = localeHL
         let vd = visitorData
 
+        // Wave 1 races all Apple HLS clients (for full 1080p vertical Shorts HLS) plus Android
+        // in parallel in a single round-trip; Wave 2 only runs if Wave 1 returned no video options.
         let waves: [[YouTubeClientConfig]] = [
-            [.iOS, .visionOS, .androidMobile],
-            [.iPadOS, .androidVR165]
+            [.iOS, .iPadOS, .visionOS, .androidMobile],
+            [.androidVR165]
         ]
 
         var mergedVideoOptions: [StreamOption] = []
