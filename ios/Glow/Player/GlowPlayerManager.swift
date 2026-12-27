@@ -37,6 +37,10 @@ final class GlowPlayerManager: ObservableObject {
 
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
+    @Published var isLiveStream: Bool = false
+    @Published var seekableStart: Double = 0
+    @Published var seekableEnd: Double = 0
+    @Published var isAtLiveEdge: Bool = true
     @Published var playbackSpeed: Double = 1.0
     @Published var isMutedBySponsorBlock: Bool = false
 
@@ -241,6 +245,10 @@ final class GlowPlayerManager: ObservableObject {
         isLoading = true
         currentTime = 0
         duration = Double(video.durationSeconds)
+        isLiveStream = video.isLive
+        seekableStart = 0
+        seekableEnd = 0
+        isAtLiveEdge = true
         relatedVideos = []
         chapters = []
         comments = []
@@ -298,6 +306,7 @@ final class GlowPlayerManager: ObservableObject {
                 updatedVideo.durationSeconds = resolution.durationSeconds
             }
             currentVideo = updatedVideo
+            isLiveStream = resolution.isLive || video.isLive
             duration = Double(max(video.durationSeconds, resolution.durationSeconds))
 
             let picked: StreamOption?
@@ -663,11 +672,29 @@ final class GlowPlayerManager: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        let clamped = max(0, duration > 0 ? min(duration, seconds) : seconds)
+        let clamped: Double
+        if isLiveStream && seekableEnd > seekableStart {
+            clamped = max(seekableStart, min(seekableEnd, seconds))
+            isAtLiveEdge = (seekableEnd - clamped) <= 12.0
+        } else {
+            clamped = max(0, duration > 0 ? min(duration, seconds) : seconds)
+        }
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
         currentTime = clamped
         updateNowPlayingPlaybackState()
+    }
+
+    func seekToLiveEdge() {
+        guard isLiveStream, seekableEnd > seekableStart else { return }
+        let livePoint = max(seekableStart, seekableEnd - 1.5)
+        seek(to: livePoint)
+        isAtLiveEdge = true
+        if !isPlaying {
+            player.play()
+            player.rate = Float(playbackSpeed)
+            isPlaying = true
+        }
     }
 
     func skipBy(_ delta: Double) {
@@ -851,6 +878,24 @@ final class GlowPlayerManager: ObservableObject {
                 let secs = time.seconds
                 guard secs.isFinite else { return }
                 self.currentTime = secs
+
+                // Update live DVR seekable window so users can scrub freely inside live streams.
+                if let item = self.player.currentItem,
+                   let rangeValue = item.seekableTimeRanges.last?.timeRangeValue {
+                    let rStart = rangeValue.start.seconds
+                    let rDur = rangeValue.duration.seconds
+                    if rStart.isFinite && rDur.isFinite && rDur > 1 {
+                        let rEnd = rStart + rDur
+                        if self.isLiveStream || !item.duration.seconds.isFinite {
+                            self.isLiveStream = true
+                            self.seekableStart = rStart
+                            self.seekableEnd = rEnd
+                            self.duration = rDur
+                            self.isAtLiveEdge = (rEnd - secs) <= 15.0
+                        }
+                    }
+                }
+
                 self.evaluateSponsorBlock(at: secs)
                 if Date().timeIntervalSince(self.lastSavedHistoryAt) > 10 {
                     self.saveCurrentProgress()

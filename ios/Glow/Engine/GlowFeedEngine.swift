@@ -280,18 +280,21 @@ actor FeedRanker {
         var pool = scored.sorted { $0.candidate.explanation.totalScore > $1.candidate.explanation.totalScore }
         var result: [RankedCandidate] = []
         var channelCounts: [String: Int] = [:]
+        var topicCounts: [String: Int] = [:]
         var recentTopics: [String] = []
 
         while !pool.isEmpty {
-            let isTopZone = result.count < 10
+            let isTopZone = result.count < 12
             let maxPerChannel = isTopZone ? 1 : 2
+            let maxPerTopicInTop = 2
 
             if let pickIdx = pool.firstIndex(where: { item in
                 let chID = item.candidate.video.channelId
                 let chOK = chID.isEmpty || (channelCounts[chID] ?? 0) < maxPerChannel
                 let topic = item.primaryTopic
-                let topicClumped = !topic.isEmpty && recentTopics.suffix(2).allSatisfy { $0 == topic } && recentTopics.count >= 2
-                return chOK && !topicClumped
+                let topicLimitOK = !isTopZone || topic.isEmpty || (topicCounts[topic] ?? 0) < maxPerTopicInTop
+                let notAdjacentSame = topic.isEmpty || recentTopics.last != topic
+                return chOK && topicLimitOK && notAdjacentSame
             }) {
                 let chosen = pool.remove(at: pickIdx)
                 result.append(chosen.candidate)
@@ -300,11 +303,16 @@ actor FeedRanker {
                     channelCounts[chID] = (channelCounts[chID] ?? 0) + 1
                 }
                 if !chosen.primaryTopic.isEmpty {
+                    topicCounts[chosen.primaryTopic] = (topicCounts[chosen.primaryTopic] ?? 0) + 1
                     recentTopics.append(chosen.primaryTopic)
                 }
             } else {
                 let fallback = pool.removeFirst()
                 result.append(fallback.candidate)
+                if !fallback.primaryTopic.isEmpty {
+                    topicCounts[fallback.primaryTopic] = (topicCounts[fallback.primaryTopic] ?? 0) + 1
+                    recentTopics.append(fallback.primaryTopic)
+                }
             }
         }
         return result
@@ -458,6 +466,7 @@ final class GlowFeedEngine {
 
     func immediateQueries(for category: HomeCategoryTab, store: LocalStore, neuro: GlowNeuroEngine) -> (queries: [String], label: String) {
         switch category {
+        case .trending: return ([], "Trending (\(store.settings.regionCode.uppercased()))")
         case .subs: return ([], "Subscriptions")
         case .music: return (["new music official audio 2026"], "Music")
         case .live: return (["live stream now"], "Live")
@@ -471,23 +480,23 @@ final class GlowFeedEngine {
             }
             let cachedPlanned = HomeFeedCache.shared.plannedQueries()
             if store.settings.appleAIEnabled && !cachedPlanned.isEmpty {
-                return (Array(cachedPlanned.prefix(4)), "Apple AI + Neuro")
+                return (Array(cachedPlanned.shuffled().prefix(3)), "Apple AI + Neuro")
             }
-            let topTopics = neuro.topTopics.prefix(6).map(\.0)
+            let topTopics = neuro.topTopics.prefix(12).map(\.0)
             var queries: [String] = []
             if let firstSearch = store.recentSearches.first, !firstSearch.isEmpty {
                 queries.append(firstSearch)
             }
-            if topTopics.count >= 2 {
-                queries.append("\(topTopics[0]) \(topTopics[1])")
-                queries.append(contentsOf: topTopics.prefix(2))
+            if topTopics.count >= 3 {
+                // Rotate across distinct top topics instead of always querying the same #1 topic!
+                queries.append(contentsOf: topTopics.shuffled().prefix(3))
             } else if let first = topTopics.first {
                 queries.append(first)
-                queries.append("\(first) new")
+                queries.append("popular videos today")
             } else {
                 queries = ["trending videos", "popular technology science", "new music 2026"]
             }
-            return (Array(queries.prefix(4)), "GlowNeuro")
+            return (Array(queries.prefix(3)), "GlowNeuro")
         }
     }
 
@@ -641,6 +650,26 @@ final class GlowFeedEngine {
                             }
                         }
 
+                        // Regional Trending blend inside Home for fresh YouTube-like discovery
+                        let regionCode = store.settings.regionCode
+                        group.addTask {
+                            guard !Task.isCancelled else { return .none }
+                            guard let page = try? await InnerTubeService.shared.fetchTrendingPage(regionGL: regionCode, continuation: nil),
+                                  !page.videos.isEmpty else { return .none }
+                            guard !Task.isCancelled else { return .none }
+                            let ranked = await FeedRanker.shared.rankWithExplanations(
+                                candidates: Array(page.videos.shuffled().prefix(5)),
+                                sourceLabel: "Trending in \(regionCode.uppercased())",
+                                snapshot: snapshot
+                            )
+                            if !ranked.isEmpty {
+                                await self.storeExplanations(ranked)
+                                continuation.yield(.videosBatch(ranked.map(\.video), continuation: nil, source: "trending"))
+                                return .ok
+                            }
+                            return .none
+                        }
+
                         // D) Small share of new/exploration topics
                         group.addTask {
                             guard !Task.isCancelled else { return .none }
@@ -728,6 +757,20 @@ final class GlowFeedEngine {
                         Task.detached(priority: .utility) {
                             await GlowFeedEngine.planQueriesForNextRefresh(topics: topTopics, titles: recentTitles)
                         }
+                    }
+                } else if category == .trending {
+                    do {
+                        let page = try await InnerTubeService.shared.fetchTrendingPage(regionGL: store.settings.regionCode, continuation: nil)
+                        guard !Task.isCancelled else {
+                            continuation.finish()
+                            return
+                        }
+                        if !page.videos.isEmpty {
+                            gotSuccess = true
+                            continuation.yield(.videosBatch(page.videos, continuation: page.continuation, source: "trending"))
+                        }
+                    } catch {
+                        firstError = error.localizedDescription
                     }
                 } else {
                     let filter: SearchFilter = (category == .music) ? .music : .videos
@@ -957,6 +1000,9 @@ final class GlowFeedEngine {
 
     private func buildInfiniteFallbackQueries(for category: HomeCategoryTab, store: LocalStore, neuro: GlowNeuroEngine) -> [String] {
         switch category {
+        case .trending:
+            let regionName = GlowRegions.displayName(for: store.settings.regionCode)
+            return ["trending videos \(regionName)", "viral videos \(regionName)", "popular today \(regionName)", "top news \(regionName)", "popular entertainment \(regionName)"]
         case .subs:
             return store.subscriptions.map { $0.name }.filter { !$0.isEmpty }
         case .music:

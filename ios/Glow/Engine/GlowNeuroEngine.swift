@@ -158,6 +158,27 @@ final class GlowNeuroEngine: ObservableObject {
         save()
     }
 
+    /// Strong explicit positive signal triggered from the three-dot "Interested" action.
+    func recordInterested(video: VideoItem) {
+        guard !LocalStore.shared.isIncognito else { return }
+        let tokens = extractTokens(from: video)
+        updateVectors(tokens: tokens, delta: 1.6, bucketDelta: 1.1)
+        for tok in tokens {
+            state.rejectionWeights.removeValue(forKey: tok)
+        }
+        state.suppressedVideoIDs.removeAll(where: { $0 == video.id })
+        if !video.channelId.isEmpty {
+            state.suppressedChannelIDs.removeAll(where: { $0 == video.channelId })
+            updateChannel(id: video.channelId, name: video.channelName, target: 0.95)
+        }
+        state.sessionTopics.append(contentsOf: tokens.prefix(4))
+        if state.sessionTopics.count > 50 {
+            state.sessionTopics = Array(state.sessionTopics.suffix(50))
+        }
+        state.totalInteractions += 1
+        save()
+    }
+
     /// Soft negative signal when a viewer skips out of a video within the first seconds.
     func recordEarlySkip(video: VideoItem, watchedSeconds: Double) {
         guard LocalStore.shared.settings.neuroEnabled, !LocalStore.shared.isIncognito, !video.isMusic, !video.isShort else { return }

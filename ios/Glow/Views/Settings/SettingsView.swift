@@ -144,7 +144,7 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Appearance") {
+            Section("Appearance & Region") {
                 Picker(selection: $store.settings.theme) {
                     ForEach(GlowThemeID.allCases) { theme in
                         HStack {
@@ -157,6 +157,27 @@ struct SettingsView: View {
                     }
                 } label: {
                     settingsLabel("Theme", icon: "paintpalette.fill", color: GlowPalette.forTheme(store.settings.theme).accent)
+                }
+
+                Picker(selection: Binding(
+                    get: { store.settings.regionCode.uppercased() },
+                    set: { newCode in
+                        store.settings.regionCode = newCode
+                        store.save()
+                        Task {
+                            await InnerTubeService.shared.updateLocale(
+                                gl: newCode,
+                                hl: store.settings.languageCode
+                            )
+                        }
+                        store.profileRevision += 1
+                    }
+                )) {
+                    ForEach(GlowRegions.all, id: \.code) { region in
+                        Text("\(region.name) (\(region.code))").tag(region.code)
+                    }
+                } label: {
+                    settingsLabel("Content Region", icon: "globe", color: .blue)
                 }
             }
 

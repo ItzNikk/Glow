@@ -177,11 +177,19 @@ struct ShortsView: View {
         "#shorts viral"
     ]
 
+    private var windowSafeInsets: UIEdgeInsets {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first
+        return window?.safeAreaInsets ?? .zero
+    }
+
     var body: some View {
         GeometryReader { geo in
             let pageSize = geo.size
-            let topInset = geo.safeAreaInsets.top
-            let bottomInset = geo.safeAreaInsets.bottom
+            // Read real window safe area because `.ignoresSafeArea()` zeros `geo.safeAreaInsets`!
+            let realInsets = windowSafeInsets
+            let topInset = max(geo.safeAreaInsets.top, realInsets.top)
+            let bottomInset = max(geo.safeAreaInsets.bottom, realInsets.bottom)
 
             ZStack(alignment: .top) {
                 Color.black.ignoresSafeArea()
@@ -646,6 +654,13 @@ private struct ShortCardView: View {
                     }
 
                     Menu {
+                        Button {
+                            neuro.recordInterested(video: short)
+                            store.toggleFavorite(short)
+                        } label: {
+                            Label("Interested", systemImage: "sparkles")
+                        }
+
                         Button {
                             store.toggleWatchLater(short)
                         } label: {

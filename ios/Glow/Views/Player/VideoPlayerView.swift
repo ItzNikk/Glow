@@ -24,6 +24,7 @@ struct VideoPlayerView: View {
     @State private var seekFeedback: String?
     @State private var seekFeedbackTask: Task<Void, Never>?
     @State private var isHolding2x: Bool = false
+    @State private var hold2xTask: Task<Void, Never>?
     @State private var speedBeforeHold: Double = 1.0
     @State private var isFullscreen: Bool = false
     @State private var dragOffsetY: CGFloat = 0
@@ -202,7 +203,7 @@ struct VideoPlayerView: View {
                         toggleControls()
                     }
                     .onLongPressGesture(
-                        minimumDuration: 0.35,
+                        minimumDuration: 3.0,
                         maximumDistance: 40,
                         pressing: { handleHold2x(pressing: $0) },
                         perform: {}
@@ -218,7 +219,7 @@ struct VideoPlayerView: View {
                         toggleControls()
                     }
                     .onLongPressGesture(
-                        minimumDuration: 0.35,
+                        minimumDuration: 3.0,
                         maximumDistance: 40,
                         pressing: { handleHold2x(pressing: $0) },
                         perform: {}
@@ -452,11 +453,36 @@ struct VideoPlayerView: View {
 
                 Spacer()
 
-                // Bottom row: time + quality badge + fullscreen toggle
+                // Bottom row: time / LIVE badge + quality badge + fullscreen toggle
                 HStack(spacing: 8) {
-                    Text("\(GlowFormat.duration(isScrubbing ? scrubValue : player.currentTime)) / \(GlowFormat.duration(player.duration))")
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.white)
+                    if player.isLiveStream {
+                        Button {
+                            player.seekToLiveEdge()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(player.isAtLiveEdge ? Color.red : Color.secondary)
+                                    .frame(width: 7, height: 7)
+                                Text(player.isAtLiveEdge ? "LIVE" : "GO LIVE")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.5), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        if !player.isAtLiveEdge && player.seekableEnd > player.currentTime {
+                            Text("-\(GlowFormat.duration(max(0, player.seekableEnd - player.currentTime)))")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.9))
+                        }
+                    } else {
+                        Text("\(GlowFormat.duration(isScrubbing ? scrubValue : player.currentTime)) / \(GlowFormat.duration(player.duration))")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+                    }
 
                     Spacer()
 
@@ -491,9 +517,11 @@ struct VideoPlayerView: View {
     }
 
     private var thinRedTimeline: some View {
-        let total = max(1.0, player.duration)
-        let current = isScrubbing ? scrubValue : player.currentTime
-        let progress = max(0.0, min(1.0, current / total))
+        let isLiveDVR = player.isLiveStream && player.seekableEnd > player.seekableStart
+        let startBound = isLiveDVR ? player.seekableStart : 0.0
+        let total = max(1.0, isLiveDVR ? (player.seekableEnd - player.seekableStart) : player.duration)
+        let rawCurrent = isScrubbing ? scrubValue : player.currentTime
+        let progress = max(0.0, min(1.0, (rawCurrent - startBound) / total))
 
         return GeometryReader { geo in
             let width = max(1, geo.size.width)
@@ -508,8 +536,8 @@ struct VideoPlayerView: View {
                     .fill(Color.red)
                     .frame(width: width * progress, height: isScrubbing ? 5 : 3)
 
-                // SponsorBlock segments
-                if !player.sponsorSegments.isEmpty && player.duration > 0 {
+                // SponsorBlock segments (non-live only)
+                if !isLiveDVR && !player.sponsorSegments.isEmpty && player.duration > 0 {
                     ForEach(player.sponsorSegments) { seg in
                         let startFrac = max(0, min(1, seg.startSeconds / total))
                         let endFrac = max(startFrac, min(1, seg.endSeconds / total))
@@ -521,7 +549,7 @@ struct VideoPlayerView: View {
                 }
 
                 // Chapter break ticks
-                if !player.chapters.isEmpty && player.duration > 0 {
+                if !isLiveDVR && !player.chapters.isEmpty && player.duration > 0 {
                     ForEach(player.chapters) { chapter in
                         if chapter.startSeconds > 1 {
                             let frac = max(0, min(1, chapter.startSeconds / total))
@@ -547,11 +575,12 @@ struct VideoPlayerView: View {
                         isScrubbing = true
                         hideControlsTask?.cancel()
                         let frac = max(0, min(1, value.location.x / width))
-                        scrubValue = frac * total
+                        scrubValue = startBound + (frac * total)
                     }
                     .onEnded { value in
                         let frac = max(0, min(1, value.location.x / width))
-                        player.seek(to: frac * total)
+                        let target = startBound + (frac * total)
+                        player.seek(to: target)
                         isScrubbing = false
                         scheduleAutoHide()
                     }
@@ -887,14 +916,24 @@ struct VideoPlayerView: View {
 
     private func handleHold2x(pressing: Bool) {
         if pressing {
-            if !isHolding2x {
-                speedBeforeHold = player.playbackSpeed
-                isHolding2x = true
-                player.setSpeed(2.0)
+            // Only enter 2x speed after a deliberate hold > 3.0 seconds; shorter presses are ignored.
+            guard !isHolding2x, hold2xTask == nil else { return }
+            hold2xTask = Task {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    speedBeforeHold = player.playbackSpeed
+                    isHolding2x = true
+                    player.setSpeed(2.0)
+                }
             }
-        } else if isHolding2x {
-            isHolding2x = false
-            player.setSpeed(speedBeforeHold)
+        } else {
+            hold2xTask?.cancel()
+            hold2xTask = nil
+            if isHolding2x {
+                isHolding2x = false
+                player.setSpeed(speedBeforeHold)
+            }
         }
     }
 

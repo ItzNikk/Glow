@@ -47,6 +47,54 @@ struct HomeView: View {
                             .padding(.top, 8)
                     }
 
+                    if selectedCategory == .trending {
+                        HStack(spacing: 10) {
+                            Image(systemName: "flame.fill")
+                                .foregroundStyle(.red)
+                            Text("Trending in \(GlowRegions.displayName(for: store.settings.regionCode))")
+                                .font(.subheadline.weight(.bold))
+                                .lineLimit(1)
+                            Spacer()
+                            Menu {
+                                ForEach(GlowRegions.all, id: \.code) { region in
+                                    Button {
+                                        store.settings.regionCode = region.code
+                                        store.save()
+                                        Task {
+                                            await InnerTubeService.shared.updateLocale(
+                                                gl: region.code,
+                                                hl: store.settings.languageCode
+                                            )
+                                        }
+                                        startFeedLoad(resetExisting: true)
+                                    } label: {
+                                        HStack {
+                                            Text(region.name)
+                                            if store.settings.regionCode.caseInsensitiveCompare(region.code) == .orderedSame {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "mappin.and.ellipse")
+                                        .font(.caption2)
+                                    Text(store.settings.regionCode.uppercased())
+                                        .font(.caption.weight(.bold))
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .bold))
+                                }
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color(.secondarySystemBackground), in: Capsule())
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 8)
+                    }
+
                     if !store.isIncognito && store.subscriptions.isEmpty && neuro.state.totalInteractions < 5 && selectedCategory == .home {
                         onboardingBanner
                             .padding(.top, 8)

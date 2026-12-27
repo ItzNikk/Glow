@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct SearchView: View {
     @EnvironmentObject private var store: LocalStore
@@ -12,8 +13,13 @@ struct SearchView: View {
     @State private var filter: SearchFilter = .all
     @State private var suggestions: [String] = []
     @State private var results = SearchResultsBundle(videos: [], channels: [], playlists: [])
+    @State private var continuationToken: String?
     @State private var isLoading: Bool = false
+    @State private var isLoadingMore: Bool = false
     @State private var errorMessage: String?
+
+    @State private var suggestionTask: Task<Void, Never>?
+    @State private var searchTask: Task<Void, Never>?
 
     var body: some View {
         ScrollView {
@@ -27,7 +33,16 @@ struct SearchView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 48)
                 } else if let errorMessage {
-                    ContentUnavailableView("Search Failed", systemImage: "exclamationmark.triangle", description: Text(errorMessage))
+                    ContentUnavailableView {
+                        Label("Search Failed", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button("Retry") {
+                            runSearch(submittedQuery.isEmpty ? query : submittedQuery)
+                        }
+                        .glowGlassProminentButtonStyle()
+                    }
                 } else if submittedQuery.isEmpty {
                     recentSearchesSection
                 } else {
@@ -35,8 +50,9 @@ struct SearchView: View {
                 }
             }
             .padding(.top, 8)
-            .padding(.bottom, 100)
+            .padding(.bottom, 110)
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Search")
         .searchable(
             text: $query,
@@ -47,24 +63,42 @@ struct SearchView: View {
         .onAppear {
             if !didAutoFocus {
                 didAutoFocus = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
                     isSearchPresented = true
                 }
             }
+        }
+        .onDisappear {
+            suggestionTask?.cancel()
+            searchTask?.cancel()
         }
         .onSubmit(of: .search) {
             runSearch(query)
         }
         .onChange(of: query) { _, newValue in
-            if newValue.trimmingCharacters(in: .whitespaces).isEmpty {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            suggestionTask?.cancel()
+
+            if trimmed.isEmpty {
+                searchTask?.cancel()
                 submittedQuery = ""
                 suggestions = []
                 results = SearchResultsBundle(videos: [], channels: [], playlists: [])
-            } else if submittedQuery != newValue {
-                Task {
+                continuationToken = nil
+                errorMessage = nil
+                isLoading = false
+            } else if trimmed != submittedQuery {
+                submittedQuery = ""
+                suggestionTask = Task {
                     try? await Task.sleep(nanoseconds: 220_000_000)
-                    guard query == newValue else { return }
-                    suggestions = await InnerTubeService.shared.searchSuggestions(query: newValue)
+                    guard !Task.isCancelled,
+                          query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
+                          submittedQuery.isEmpty else { return }
+                    let fetched = await InnerTubeService.shared.searchSuggestions(query: trimmed)
+                    guard !Task.isCancelled,
+                          query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
+                          submittedQuery.isEmpty else { return }
+                    suggestions = fetched
                 }
             }
         }
@@ -76,8 +110,9 @@ struct SearchView: View {
                 ForEach(SearchFilter.allCases) { item in
                     Button {
                         filter = item
-                        if !submittedQuery.isEmpty {
-                            runSearch(submittedQuery)
+                        let active = submittedQuery.isEmpty ? query : submittedQuery
+                        if !active.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            runSearch(active)
                         }
                     } label: {
                         Text(item.rawValue)
@@ -85,10 +120,9 @@ struct SearchView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
                             .foregroundStyle(filter == item ? Color.white : Color.primary)
-                            .background(filter == item ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.clear), in: Capsule())
+                            .background(filter == item ? AnyShapeStyle(.tint) : AnyShapeStyle(Color(.secondarySystemBackground)), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .glowGlassCapsule(interactive: true)
                 }
             }
             .padding(.horizontal)
@@ -107,6 +141,7 @@ struct SearchView: View {
                             .foregroundStyle(.secondary)
                         Text(text)
                             .foregroundStyle(.primary)
+                            .lineLimit(1)
                         Spacer()
                         Image(systemName: "arrow.up.left")
                             .font(.caption)
@@ -114,6 +149,7 @@ struct SearchView: View {
                     }
                     .padding(.horizontal)
                     .padding(.vertical, 12)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 Divider().padding(.leading, 44)
@@ -152,10 +188,12 @@ struct SearchView: View {
                                 .foregroundStyle(.secondary)
                             Text(item)
                                 .foregroundStyle(.primary)
+                                .lineLimit(1)
                             Spacer()
                         }
                         .padding(.horizontal)
                         .padding(.vertical, 10)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -172,16 +210,23 @@ struct SearchView: View {
                     ForEach(results.channels) { ch in
                         NavigationLink(value: AppRoute.channel(ch.id, ch.name)) {
                             HStack(spacing: 12) {
-                                AsyncThumbView(url: URL(string: ch.avatarURL), cornerRadius: 26)
-                                    .frame(width: 52, height: 52)
-                                    .clipShape(Circle())
+                                ChannelAvatarView(
+                                    channelId: ch.id,
+                                    channelName: ch.name,
+                                    avatarURL: ch.avatarURL,
+                                    size: 52
+                                )
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(ch.name)
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
-                                    Text(ch.subscriberCountText)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    if !ch.subscriberCountText.isEmpty {
+                                        Text(ch.subscriberCountText)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
                                 Spacer()
                                 Image(systemName: "chevron.right")
@@ -190,6 +235,7 @@ struct SearchView: View {
                             }
                             .padding(.horizontal)
                         }
+                        .buttonStyle(.plain)
                     }
                 }
 
@@ -208,45 +254,60 @@ struct SearchView: View {
                                     Text([pl.author, pl.videoCountText].filter { !$0.isEmpty }.joined(separator: " • "))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                            }
-                            .padding(.horizontal)
-                        }
-                    }
-                }
-
-                ForEach(results.videos) { video in
-                    if filter == .music {
-                        Button {
-                            player.playMusic(video, inQueue: results.videos)
-                        } label: {
-                            HStack(spacing: 12) {
-                                AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 10)
-                                    .frame(width: 56, height: 56)
-                                    .clipped()
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(video.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(video.channelName)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
                                 Spacer()
-                                Text(video.durationText)
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
                             }
                             .padding(.horizontal)
                         }
                         .buttonStyle(.plain)
-                    } else {
-                        VideoCardView(video: video)
-                            .padding(.horizontal)
                     }
+                }
+
+                ForEach(Array(results.videos.enumerated()), id: \.element.id) { idx, video in
+                    Group {
+                        if filter == .music {
+                            Button {
+                                player.playMusic(video, inQueue: results.videos)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 10)
+                                        .frame(width: 56, height: 56)
+                                        .clipped()
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(video.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(video.channelName)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Text(video.durationText)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            VideoCardView(video: video)
+                                .padding(.horizontal)
+                        }
+                    }
+                    .onAppear {
+                        if idx >= max(0, results.videos.count - 3) {
+                            loadMoreIfNeeded()
+                        }
+                    }
+                }
+
+                if isLoadingMore {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
                 }
             }
         }
@@ -255,20 +316,63 @@ struct SearchView: View {
     private func runSearch(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        suggestionTask?.cancel()
+        searchTask?.cancel()
+        resignKeyboard()
+
         submittedQuery = trimmed
         suggestions = []
         errorMessage = nil
         isLoading = true
+        isLoadingMore = false
+        continuationToken = nil
         store.addRecentSearch(trimmed)
         neuro.recordSearch(query: trimmed)
 
-        Task {
+        let activeFilter = filter
+        searchTask = Task {
             do {
-                results = try await InnerTubeService.shared.search(query: trimmed, filter: filter)
+                let page = try await InnerTubeService.shared.fetchSearchPage(
+                    query: trimmed,
+                    filter: activeFilter,
+                    continuation: nil
+                )
+                guard !Task.isCancelled, submittedQuery == trimmed, filter == activeFilter else { return }
+                results = page.bundle
+                continuationToken = page.continuation
+                isLoading = false
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
+                if (error as NSError).code == NSURLErrorCancelled { return }
                 errorMessage = error.localizedDescription
+                isLoading = false
             }
-            isLoading = false
         }
+    }
+
+    private func loadMoreIfNeeded() {
+        guard !isLoading, !isLoadingMore, let token = continuationToken, !token.isEmpty else { return }
+        let activeQuery = submittedQuery
+        let activeFilter = filter
+        isLoadingMore = true
+        Task {
+            defer { isLoadingMore = false }
+            guard let page = try? await InnerTubeService.shared.fetchSearchPage(
+                query: activeQuery,
+                filter: activeFilter,
+                continuation: token
+            ), submittedQuery == activeQuery, filter == activeFilter else { return }
+
+            let existingIDs = Set(results.videos.map(\.id))
+            let newVideos = page.bundle.videos.filter { !existingIDs.contains($0.id) }
+            results.videos.append(contentsOf: newVideos)
+            continuationToken = page.continuation
+        }
+    }
+
+    private func resignKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 }

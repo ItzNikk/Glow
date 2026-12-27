@@ -364,6 +364,7 @@ struct NotificationItem: Identifiable, Hashable, Codable {
 
 enum HomeCategoryTab: String, CaseIterable, Identifiable {
     case home = "Home"
+    case trending = "Trending"
     case subs = "Subs"
     case music = "Music"
     case live = "Live"
@@ -373,6 +374,35 @@ enum HomeCategoryTab: String, CaseIterable, Identifiable {
     case sports = "Sports"
 
     var id: String { rawValue }
+}
+
+enum GlowRegions {
+    static let all: [(code: String, name: String)] = [
+        ("US", "United States"),
+        ("IN", "India"),
+        ("GB", "United Kingdom"),
+        ("CA", "Canada"),
+        ("AU", "Australia"),
+        ("DE", "Germany"),
+        ("FR", "France"),
+        ("JP", "Japan"),
+        ("KR", "South Korea"),
+        ("BR", "Brazil"),
+        ("MX", "Mexico"),
+        ("ES", "Spain"),
+        ("IT", "Italy"),
+        ("NL", "Netherlands"),
+        ("SE", "Sweden"),
+        ("SG", "Singapore"),
+        ("AE", "United Arab Emirates"),
+        ("ID", "Indonesia"),
+        ("PH", "Philippines"),
+        ("ZA", "South Africa")
+    ]
+
+    static func displayName(for code: String) -> String {
+        all.first(where: { $0.code.caseInsensitiveCompare(code) == .orderedSame })?.name ?? code.uppercased()
+    }
 }
 
 enum AppRoute: Hashable {

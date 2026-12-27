@@ -210,6 +210,51 @@ actor InnerTubeService {
         return (merged, firstToken)
     }
 
+    func fetchTrendingPage(regionGL: String? = nil, continuation: String? = nil) async throws -> (videos: [VideoItem], continuation: String?) {
+        let _ = await ensureVisitorData()
+        let gl = (regionGL?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()).flatMap { $0.count == 2 ? $0 : nil } ?? localeGL
+
+        if let continuation, !continuation.isEmpty {
+            let body: [String: Any] = [
+                "context": YouTubeClientConfig.web.contextDictionary(gl: gl, hl: localeHL, visitorData: visitorData),
+                "continuation": continuation
+            ]
+            let json = try await postJSON(
+                urlString: "\(YouTubeClientConfig.apiYouTube)browse",
+                client: .web,
+                origin: YouTubeClientConfig.originYouTube,
+                body: body
+            )
+            return (
+                InnerTubeParsers.parseVideos(from: json).filter { !$0.isShort },
+                InnerTubeParsers.parseFeedContinuationToken(from: json)
+            )
+        }
+
+        // Primary: YouTube regional Trending feed (`FEtrending`) with explicit `gl`.
+        let body: [String: Any] = [
+            "context": YouTubeClientConfig.web.contextDictionary(gl: gl, hl: localeHL, visitorData: visitorData),
+            "browseId": "FEtrending"
+        ]
+        if let json = try? await postJSON(
+            urlString: "\(YouTubeClientConfig.apiYouTube)browse",
+            client: .web,
+            origin: YouTubeClientConfig.originYouTube,
+            body: body
+        ) {
+            let videos = InnerTubeParsers.parseVideos(from: json).filter { !$0.isShort }
+            if videos.count >= 4 {
+                return (videos, InnerTubeParsers.parseFeedContinuationToken(from: json))
+            }
+        }
+
+        // Fallback: regional trending search query using explicit country name.
+        let regionName = GlowRegions.displayName(for: gl)
+        let query = "trending videos today \(regionName)"
+        let page = try await fetchSearchPage(query: query, filter: .videos, continuation: nil)
+        return (page.bundle.videos.filter { !$0.isShort }, page.continuation)
+    }
+
     func fetchMusicHome() async throws -> [(title: String, items: [VideoItem])] {
         let _ = await ensureVisitorData()
         let queries: [(String, String)] = [

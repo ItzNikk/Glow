@@ -142,6 +142,11 @@ struct VideoCardView: View {
                         } label: {
                             Label("Why this video?", systemImage: "info.circle")
                         }
+                        Button {
+                            GlowNeuroEngine.shared.recordInterested(video: video)
+                        } label: {
+                            Label("Interested", systemImage: "sparkles")
+                        }
                         if let onNotInterested {
                             Divider()
                             Button(role: .destructive) {
