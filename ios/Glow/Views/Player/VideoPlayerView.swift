@@ -45,9 +45,6 @@ struct VideoPlayerView: View {
             GeometryReader { geo in
                 let isLandscape = geo.size.width > geo.size.height
                 let showFull = isFullscreen || isLandscape
-                let clampedDrag = showFull ? 0 : max(0, dragOffsetY)
-                let dragScale = 1.0 - min(0.08, clampedDrag / 1600.0)
-                let dragCornerRadius = min(28, clampedDrag / 12.0)
 
                 VStack(spacing: 0) {
                     videoViewport(isFull: showFull, containerSize: geo.size)

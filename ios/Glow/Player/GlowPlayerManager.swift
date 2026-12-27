@@ -515,7 +515,7 @@ final class GlowPlayerManager: ObservableObject {
             }
 
             // Auto-select the creator's Original audio track rather than auto-dubbed/translated tracks.
-            let preferredOriginalEntry: (key: String, opt: AVMediaSelectionOption)? = {
+            let preferredOriginalEntry: (key: String, value: AVMediaSelectionOption)? = {
                 if let explicit = map.first(where: { $0.value.displayName.lowercased().contains("original") }) {
                     return explicit
                 }
@@ -526,8 +526,8 @@ final class GlowPlayerManager: ObservableObject {
                 return nil
             }()
 
-            if let target = preferredOriginalEntry, selectedOpt != target.opt {
-                item.select(target.opt, in: group)
+            if let target = preferredOriginalEntry, selectedOpt != target.value {
+                item.select(target.value, in: group)
                 for idx in choices.indices {
                     choices[idx] = AudioTrackChoice(
                         id: choices[idx].id,
