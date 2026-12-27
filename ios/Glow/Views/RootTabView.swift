@@ -133,7 +133,7 @@ struct RootTabView: View {
                 }
             }
             Tab("Shorts", systemImage: "play.square.stack.fill", value: GlowTab.shorts) {
-                ShortsView()
+                ShortsView(isTabSelected: selectedTab == .shorts)
             }
             Tab("Music", systemImage: "music.note", value: GlowTab.music) {
                 NavigationStack {

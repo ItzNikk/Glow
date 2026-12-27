@@ -654,6 +654,7 @@ struct HomeView: View {
         if let cached = HomeFeedCache.shared.feed(for: category) {
             videos = cached.videos.filter { !neuro.isSuppressed(videoId: $0.id, channelId: $0.channelId) }
             shorts = cached.shorts.filter { !neuro.isSuppressed(videoId: $0.id, channelId: $0.channelId) }
+            if !shorts.isEmpty { player.cachedHomeShorts = shorts }
             subShelf = cached.subscriptionShelf.filter { !neuro.isSuppressed(videoId: $0.id, channelId: $0.channelId) }
             topicLabel = cached.topicLabel
             engineLabel = cached.engineLabel
@@ -800,6 +801,7 @@ struct HomeView: View {
             }
             if !fresh.isEmpty {
                 shorts.append(contentsOf: fresh)
+                player.cachedHomeShorts = shorts
                 persistCache(for: category)
             }
 
@@ -888,6 +890,7 @@ struct HomeView: View {
             await MainActor.run {
                 guard selectedCategory == category else { return }
                 shorts = next
+                player.cachedHomeShorts = next
                 persistCache(for: category)
             }
         }

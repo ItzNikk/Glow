@@ -75,6 +75,7 @@ final class GlowPlayerManager: ObservableObject {
     @Published var pendingShortID: String?
     @Published var pendingShortQueue: [VideoItem] = []
     @Published var shouldOpenShortsTab: Bool = false
+    @Published var cachedHomeShorts: [VideoItem] = []
 
     @Published var sleepTimerRemaining: Int? = nil
 

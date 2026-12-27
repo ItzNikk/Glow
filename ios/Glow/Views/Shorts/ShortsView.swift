@@ -211,6 +211,8 @@ private final class ShortsPlaybackController: ObservableObject {
 }
 
 struct ShortsView: View {
+    var isTabSelected: Bool = true
+
     @EnvironmentObject private var store: LocalStore
     @EnvironmentObject private var player: GlowPlayerManager
     @EnvironmentObject private var neuro: GlowNeuroEngine
@@ -223,6 +225,7 @@ struct ShortsView: View {
     @State private var isLoadingMore: Bool = false
     @State private var errorMessage: String?
     @State private var pageIndex: Int = 0
+    @State private var lastTrace: String = "init"
     @GestureState private var dragOffset: CGFloat = 0
 
     private let extraQueries = [
@@ -365,7 +368,7 @@ struct ShortsView: View {
 
                 // Self-hiding diagnostic line: disappears completely once video renders!
                 if shorts.isEmpty || geo.size.height < 100 || (!shortsPlayer.isVideoReady && !shortsPlayer.isLoading) {
-                    Text("Shorts debug: n=\(shorts.count) g=\(Int(geo.size.width))x\(Int(geo.size.height)) p=\(Int(pageSize.width))x\(Int(pageSize.height)) v=\(shortsPlayer.isVideoReady ? "ok" : "wait") \(shortsPlayer.activeStreamKey)")
+                    Text("n=\(shorts.count) tab=\(isTabSelected ? 1 : 0) t=\(lastTrace) v=\(shortsPlayer.isVideoReady ? "ok" : "wait") \(shortsPlayer.activeStreamKey)")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 8)
@@ -375,29 +378,20 @@ struct ShortsView: View {
                         .allowsHitTesting(false)
                 }
             }
-            .onAppear {
-                if consumePendingShort() {
+            .task(id: isTabSelected) {
+                guard isTabSelected else {
+                    shortsPlayer.pause()
                     return
                 }
-                if shorts.isEmpty {
-                    Task { await loadInitialShorts() }
-                } else {
-                    player.player.pause()
-                    player.isPlaying = false
-                    if let active = shorts.first(where: { $0.id == activeShortID }) {
-                        if shortsPlayer.activeID == active.id {
-                            shortsPlayer.resumeIfReady()
-                        } else {
-                            shortsPlayer.activate(short: active)
-                        }
-                    }
-                }
+                await activateShortsTab()
             }
             .onChange(of: player.pendingShortID) { _, _ in
-                _ = consumePendingShort()
+                if isTabSelected {
+                    _ = consumePendingShort()
+                }
             }
             .onChange(of: activeShortID) { _, newID in
-                guard let newID, let match = shorts.first(where: { $0.id == newID }) else { return }
+                guard isTabSelected, let newID, let match = shorts.first(where: { $0.id == newID }) else { return }
                 player.player.pause()
                 player.isPlaying = false
                 shortsPlayer.activate(short: match)
@@ -406,7 +400,9 @@ struct ShortsView: View {
                 }
             }
             .onChange(of: store.profileRevision) { _, _ in
-                Task { await refreshShorts() }
+                if isTabSelected {
+                    Task { await refreshShorts() }
+                }
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase != .active {
@@ -414,7 +410,6 @@ struct ShortsView: View {
                 }
             }
             .onDisappear {
-                // Keep active short buffered when switching tabs so returning is instant.
                 shortsPlayer.pause()
             }
         }
@@ -472,6 +467,45 @@ struct ShortsView: View {
                     }
                 }
         )
+    }
+
+    private func activateShortsTab() async {
+        if consumePendingShort() {
+            lastTrace = "pending"
+            return
+        }
+        if shorts.isEmpty {
+            // Instant seed from Home Shorts shelf so there is zero blank state!
+            if !player.cachedHomeShorts.isEmpty {
+                shorts = player.cachedHomeShorts
+                activeShortID = shorts.first?.id
+                errorMessage = nil
+                lastTrace = "seed"
+                if let first = shorts.first {
+                    player.player.pause()
+                    player.isPlaying = false
+                    shortsPlayer.activate(short: first)
+                }
+                if shorts.count < 8 {
+                    await loadMoreShorts()
+                }
+                return
+            }
+            lastTrace = "loadInit"
+            await loadInitialShorts()
+        } else {
+            lastTrace = "resume"
+            player.player.pause()
+            player.isPlaying = false
+            if let active = shorts.first(where: { $0.id == activeShortID }) ?? shorts.first {
+                activeShortID = active.id
+                if shortsPlayer.activeID == active.id {
+                    shortsPlayer.resumeIfReady()
+                } else {
+                    shortsPlayer.activate(short: active)
+                }
+            }
+        }
     }
 
     @discardableResult
