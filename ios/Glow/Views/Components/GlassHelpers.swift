@@ -37,22 +37,20 @@ extension View {
         }
     }
 
+    /// Standard native flat button style (keeps Liquid Glass reserved for navigation chrome).
     @ViewBuilder
     func glowGlassButtonStyle() -> some View {
-        if #available(iOS 26.0, *) {
-            self.buttonStyle(.glass)
-        } else {
-            self.buttonStyle(.bordered)
-        }
+        self
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
     }
 
+    /// Standard native prominent button style (Subscribe, Retry, Primary actions).
     @ViewBuilder
     func glowGlassProminentButtonStyle() -> some View {
-        if #available(iOS 26.0, *) {
-            self.buttonStyle(.glassProminent)
-        } else {
-            self.buttonStyle(.borderedProminent)
-        }
+        self
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
     }
 
     @ViewBuilder

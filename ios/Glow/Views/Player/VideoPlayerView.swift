@@ -92,7 +92,7 @@ struct VideoPlayerView: View {
                                             .font(.caption.weight(.semibold))
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 6)
-                                            .glowGlassCapsule()
+                                            .background(Color(.secondarySystemBackground), in: Capsule())
                                     }
 
                                     if !player.chapters.isEmpty {
@@ -640,6 +640,7 @@ struct VideoPlayerView: View {
             Spacer()
 
             if !video.channelId.isEmpty {
+                let subscribed = store.isSubscribed(video.channelId)
                 Button {
                     store.toggleSubscription(
                         ChannelInfo(
@@ -653,93 +654,114 @@ struct VideoPlayerView: View {
                         )
                     )
                 } label: {
-                    Text(store.isSubscribed(video.channelId) ? "Subscribed" : "Subscribe")
+                    Text(subscribed ? "Subscribed" : "Subscribe")
                         .font(.caption.weight(.bold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
+                        .foregroundStyle(subscribed ? Color.primary : Color(.systemBackground))
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 8)
+                        .background(subscribed ? Color(.secondarySystemBackground) : Color.primary, in: Capsule())
                 }
-                .glowGlassProminentButtonStyle()
+                .buttonStyle(.plain)
             }
         }
     }
 
     private func actionBar(_ video: VideoItem) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            GlowGlassGroup(spacing: 8) {
-                HStack(spacing: 8) {
-                    Button {
-                        store.toggleFavorite(video)
-                        neuro.recordLike(video: video)
-                    } label: {
-                        Label(
-                            player.voteCounts.map { GlowFormat.compactCount($0.likes) } ?? (store.isFavorite(video.id) ? "Liked" : "Like"),
-                            systemImage: store.isFavorite(video.id) ? "hand.thumbsup.fill" : "hand.thumbsup"
-                        )
+            HStack(spacing: 8) {
+                Button {
+                    store.toggleFavorite(video)
+                    neuro.recordLike(video: video)
+                } label: {
+                    Label(
+                        player.voteCounts.map { GlowFormat.compactCount($0.likes) } ?? (store.isFavorite(video.id) ? "Liked" : "Like"),
+                        systemImage: store.isFavorite(video.id) ? "hand.thumbsup.fill" : "hand.thumbsup"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(Color(.secondarySystemBackground), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if let votes = player.voteCounts, store.settings.returnYouTubeDislikeEnabled {
+                    Label(GlowFormat.compactCount(votes.dislikes), systemImage: "hand.thumbsdown")
                         .font(.caption.weight(.semibold))
-                    }
-                    .glowGlassButtonStyle()
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                }
 
-                    if let votes = player.voteCounts, store.settings.returnYouTubeDislikeEnabled {
-                        Label(GlowFormat.compactCount(votes.dislikes), systemImage: "hand.thumbsdown")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .glowGlassCapsule()
-                    }
+                Button {
+                    showSummary = true
+                    Task { await player.loadCommentsIfNeeded() }
+                } label: {
+                    Label("Summarize", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                }
+                .buttonStyle(.plain)
 
-                    Button {
-                        showSummary = true
-                        Task { await player.loadCommentsIfNeeded() }
-                    } label: {
-                        Label("Summarize", systemImage: "sparkles")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .glowGlassButtonStyle()
-
-                    if player.availableAudioTracks.count > 1 {
-                        Menu {
-                            ForEach(player.availableAudioTracks) { track in
-                                Button {
-                                    player.selectAudioTrack(id: track.id)
-                                } label: {
-                                    HStack {
-                                        Text(track.displayName)
-                                        if track.isSelected {
-                                            Image(systemName: "checkmark")
-                                        }
+                if player.availableAudioTracks.count > 1 {
+                    Menu {
+                        ForEach(player.availableAudioTracks) { track in
+                            Button {
+                                player.selectAudioTrack(id: track.id)
+                            } label: {
+                                HStack {
+                                    Text(track.displayName)
+                                    if track.isSelected {
+                                        Image(systemName: "checkmark")
                                     }
                                 }
                             }
-                        } label: {
-                            Label(player.activeAudioTrackName, systemImage: "waveform")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
                         }
-                        .glowGlassButtonStyle()
-                    }
-
-                    Button {
-                        player.isVideoSheetPresented = false
-                        player.isAudioMode = true
-                        player.isMusicSheetPresented = true
-                        Task { await player.fetchLyricsForCurrent() }
                     } label: {
-                        Label("Listen", systemImage: "headphones")
+                        Label(player.activeAudioTrackName, systemImage: "waveform")
                             .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .background(Color(.secondarySystemBackground), in: Capsule())
                     }
-                    .glowGlassButtonStyle()
-
-                    Button {
-                        Task { await downloads.download(video: video, audioOnly: false) }
-                    } label: {
-                        Label(
-                            downloads.activeDownloads.contains(video.id) ? "Saving…" : (store.download(for: video.id) != nil ? "Saved" : "Save"),
-                            systemImage: store.download(for: video.id) != nil ? "checkmark.circle.fill" : "arrow.down.circle"
-                        )
-                        .font(.caption.weight(.semibold))
-                    }
-                    .glowGlassButtonStyle()
+                    .buttonStyle(.plain)
                 }
+
+                Button {
+                    player.isVideoSheetPresented = false
+                    player.isAudioMode = true
+                    player.isMusicSheetPresented = true
+                    Task { await player.fetchLyricsForCurrent() }
+                } label: {
+                    Label("Listen", systemImage: "headphones")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Task { await downloads.download(video: video, audioOnly: false) }
+                } label: {
+                    Label(
+                        downloads.activeDownloads.contains(video.id) ? "Saving…" : (store.download(for: video.id) != nil ? "Saved" : "Save"),
+                        systemImage: store.download(for: video.id) != nil ? "checkmark.circle.fill" : "arrow.down.circle"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(Color(.secondarySystemBackground), in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
         }
     }

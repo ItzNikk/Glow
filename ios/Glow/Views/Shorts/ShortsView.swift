@@ -8,15 +8,18 @@ private final class ShortsPlaybackController: ObservableObject {
 
     @Published var isPlaying = false
     @Published var isLoading = false
+    @Published var isVideoReady = false
     @Published var isMuted = false
     @Published var activeID: String?
     @Published var errorMessage: String?
 
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
+    private var sizeObservation: NSKeyValueObservation?
     private var loadToken = UUID()
     private var fallbackOption: StreamOption?
     private var triedFallback = false
+    private var videoCheckTask: Task<Void, Never>?
 
     init() {
         player.automaticallyWaitsToMinimizeStalling = true
@@ -45,25 +48,30 @@ private final class ShortsPlaybackController: ObservableObject {
         loadToken = token
         activeID = short.id
         isLoading = true
+        isVideoReady = false
         errorMessage = nil
         fallbackOption = nil
         triedFallback = false
+        videoCheckTask?.cancel()
         statusObservation?.invalidate()
+        sizeObservation?.invalidate()
         player.pause()
         player.replaceCurrentItem(with: nil)
 
         Task {
             do {
-                let res = try await InnerTubeService.shared.resolveStreams(videoId: short.id, preferHLS: true)
+                let res = try await InnerTubeService.shared.resolveStreams(videoId: short.id, preferHLS: false)
                 guard self.loadToken == token else { return }
 
-                let primary = res.videoOptions.first(where: { $0.isHLS })
-                    ?? res.videoOptions.first
-                    ?? res.audioOptions.first
-                self.fallbackOption = res.videoOptions.first(where: { !$0.isHLS && $0.id != primary?.id })
+                // Prefer progressive muxed MP4 for instant frame-1 rendering on AVPlayerLayer
+                // (avoids audio-only/black-frame HLS issues inside vertical paging views).
+                let mp4 = res.videoOptions.first(where: { !$0.isHLS && !$0.isAudioOnly })
+                let hls = res.videoOptions.first(where: { $0.isHLS })
+                let primary = mp4 ?? hls ?? res.videoOptions.first
+                self.fallbackOption = (primary?.id == mp4?.id) ? hls : mp4
 
                 guard let chosen = primary, let url = chosen.parsedURL else {
-                    self.errorMessage = "Stream unavailable"
+                    self.errorMessage = "Video stream unavailable"
                     self.isLoading = false
                     return
                 }
@@ -78,8 +86,21 @@ private final class ShortsPlaybackController: ObservableObject {
 
     private func start(option: StreamOption, url: URL, token: UUID) {
         statusObservation?.invalidate()
+        sizeObservation?.invalidate()
+        videoCheckTask?.cancel()
+        isVideoReady = false
+
         let options: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": option.userAgent]]
         let item = AVPlayerItem(asset: AVURLAsset(url: url, options: options))
+
+        sizeObservation = item.observe(\.presentationSize, options: [.new, .initial]) { [weak self] observed, _ in
+            Task { @MainActor in
+                guard let self, self.loadToken == token else { return }
+                if observed.presentationSize.width > 0 && observed.presentationSize.height > 0 {
+                    self.isVideoReady = true
+                }
+            }
+        }
 
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
             Task { @MainActor in
@@ -87,9 +108,23 @@ private final class ShortsPlaybackController: ObservableObject {
                 if observed.status == .readyToPlay {
                     self.isLoading = false
                     self.errorMessage = nil
+                    if observed.presentationSize.width > 0 && observed.presentationSize.height > 0 {
+                        self.isVideoReady = true
+                    }
                     self.player.isMuted = self.isMuted
                     self.player.play()
                     self.isPlaying = true
+
+                    // Safety net: if stream plays audio with zero video dimensions after 2.2s, try fallback stream.
+                    self.videoCheckTask?.cancel()
+                    self.videoCheckTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 2_200_000_000)
+                        guard let self, !Task.isCancelled, self.loadToken == token else { return }
+                        if !self.isVideoReady, !self.triedFallback, let fb = self.fallbackOption, let fbURL = fb.parsedURL {
+                            self.triedFallback = true
+                            self.start(option: fb, url: fbURL, token: token)
+                        }
+                    }
                 } else if observed.status == .failed {
                     if !self.triedFallback, let fb = self.fallbackOption, let fbURL = fb.parsedURL {
                         self.triedFallback = true
@@ -255,7 +290,7 @@ struct ShortsView: View {
                             .frame(width: 36, height: 36)
                     }
                     .buttonStyle(.plain)
-                    .glowGlassCapsule(interactive: true)
+                    .background(Color.black.opacity(0.45), in: Circle())
                     .accessibilityLabel("Back")
 
                     Text("Shorts")
@@ -281,7 +316,7 @@ struct ShortsView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isLoading)
-                    .glowGlassCapsule(interactive: true)
+                    .background(Color.black.opacity(0.45), in: Circle())
                     .accessibilityLabel("Refresh Shorts")
 
                     Button {
@@ -293,7 +328,7 @@ struct ShortsView: View {
                             .frame(width: 36, height: 36)
                     }
                     .buttonStyle(.plain)
-                    .glowGlassCapsule(interactive: true)
+                    .background(Color.black.opacity(0.45), in: Circle())
                     .accessibilityLabel(shortsPlayer.isMuted ? "Unmute Shorts" : "Mute Shorts")
                 }
                 .padding(.horizontal, 16)
@@ -503,12 +538,15 @@ private struct ShortCardView: View {
                 .frame(width: viewportSize.width, height: viewportSize.height)
                 .background(Color.black)
                 .clipped()
+                .opacity(isActive && shortsPlayer.isVideoReady ? 0 : 1)
+                .animation(.easeOut(duration: 0.18), value: shortsPlayer.isVideoReady)
 
             if isActive {
-                VideoSurfaceView(
+                ShortsVideoLayerView(
                     player: shortsPlayer.player,
-                    togglePiPTrigger: $togglePiP,
-                    videoGravity: .resizeAspectFill
+                    onReadyForDisplay: {
+                        shortsPlayer.isVideoReady = true
+                    }
                 )
                 .frame(width: viewportSize.width, height: viewportSize.height)
                 .clipped()
@@ -562,7 +600,7 @@ private struct ShortCardView: View {
                     .font(.system(size: 38))
                     .foregroundStyle(.white)
                     .padding(22)
-                    .glowGlassCapsule()
+                    .background(Color.black.opacity(0.55), in: Circle())
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(false)
             }
@@ -751,7 +789,7 @@ private struct ShortCardView: View {
                                 .font(.system(size: 21, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .frame(width: 46, height: 46)
-                                .glowGlassCapsule(interactive: true)
+                                .background(Color.black.opacity(0.45), in: Circle())
                             Text("More")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.white)
@@ -791,7 +829,7 @@ private struct ShortCardView: View {
                     .font(.system(size: 21, weight: .semibold))
                     .foregroundStyle(tint)
                     .frame(width: 46, height: 46)
-                    .glowGlassCapsule(interactive: true)
+                    .background(Color.black.opacity(0.45), in: Circle())
                 Text(label)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white)
@@ -800,5 +838,56 @@ private struct ShortCardView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibility)
+    }
+}
+
+/// Dedicated layer-backed AVPlayerLayer view for vertical Shorts (no competing AVPictureInPictureController).
+/// Using `layerClass = AVPlayerLayer.self` guarantees immediate bounds synchronization at 60/120 Hz.
+private struct ShortsVideoLayerView: UIViewRepresentable {
+    let player: AVPlayer
+    let onReadyForDisplay: () -> Void
+
+    func makeUIView(context: Context) -> ShortsPlayerLayerUIView {
+        let view = ShortsPlayerLayerUIView()
+        view.backgroundColor = .clear
+        view.playerLayer.videoGravity = .resizeAspectFill
+        view.playerLayer.player = player
+        view.onReadyForDisplay = onReadyForDisplay
+        return view
+    }
+
+    func updateUIView(_ uiView: ShortsPlayerLayerUIView, context: Context) {
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
+        uiView.playerLayer.videoGravity = .resizeAspectFill
+        uiView.onReadyForDisplay = onReadyForDisplay
+        if uiView.playerLayer.isReadyForDisplay {
+            DispatchQueue.main.async {
+                uiView.onReadyForDisplay?()
+            }
+        }
+    }
+
+    final class ShortsPlayerLayerUIView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+        var onReadyForDisplay: (() -> Void)?
+        private var readyObservation: NSKeyValueObservation?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new, .initial]) { [weak self] layer, _ in
+                if layer.isReadyForDisplay {
+                    DispatchQueue.main.async {
+                        self?.onReadyForDisplay?()
+                    }
+                }
+            }
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
     }
 }

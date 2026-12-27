@@ -148,13 +148,18 @@ struct ChannelView: View {
                     }
                 }
                 Spacer()
+                let subscribed = store.isSubscribed(info.id)
                 Button {
                     store.toggleSubscription(info)
                 } label: {
-                    Text(store.isSubscribed(info.id) ? "Subscribed" : "Subscribe")
+                    Text(subscribed ? "Subscribed" : "Subscribe")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(subscribed ? Color.primary : Color(.systemBackground))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(subscribed ? Color(.secondarySystemBackground) : Color.primary, in: Capsule())
                 }
-                .glowGlassProminentButtonStyle()
+                .buttonStyle(.plain)
             }
             .padding(.horizontal)
 
