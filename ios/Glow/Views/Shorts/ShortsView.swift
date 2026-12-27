@@ -249,9 +249,19 @@ struct ShortsView: View {
         return window?.safeAreaInsets ?? .zero
     }
 
+    private var windowBounds: CGSize {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first
+        return window?.bounds.size ?? UIScreen.main.bounds.size
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let pageSize = geo.size
+            let fallback = windowBounds
+            let pageSize = CGSize(
+                width: geo.size.width > 100 ? geo.size.width : fallback.width,
+                height: geo.size.height > 100 ? geo.size.height : fallback.height
+            )
             // Read real window safe area because `.ignoresSafeArea()` zeros `geo.safeAreaInsets`!
             let realInsets = windowSafeInsets
             let topInset = max(geo.safeAreaInsets.top, realInsets.top)
@@ -277,6 +287,20 @@ struct ShortsView: View {
                         .glowGlassProminentButtonStyle()
                     }
                     .foregroundStyle(.white)
+                    .frame(width: pageSize.width, height: pageSize.height)
+                } else if shorts.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "play.square.stack")
+                            .font(.largeTitle)
+                            .foregroundStyle(.white.opacity(0.7))
+                        Text("No Shorts loaded yet")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                        Button("Load Shorts") {
+                            Task { await loadInitialShorts() }
+                        }
+                        .glowGlassProminentButtonStyle()
+                    }
                     .frame(width: pageSize.width, height: pageSize.height)
                 } else {
                     pager(pageSize: pageSize, topInset: topInset, bottomInset: bottomInset)
@@ -338,6 +362,18 @@ struct ShortsView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, max(topInset, 20) + 6)
                 .frame(width: pageSize.width)
+
+                // Self-hiding diagnostic line: disappears completely once video renders!
+                if shorts.isEmpty || geo.size.height < 100 || (!shortsPlayer.isVideoReady && !shortsPlayer.isLoading) {
+                    Text("Shorts debug: n=\(shorts.count) g=\(Int(geo.size.width))x\(Int(geo.size.height)) p=\(Int(pageSize.width))x\(Int(pageSize.height)) v=\(shortsPlayer.isVideoReady ? "ok" : "wait") \(shortsPlayer.activeStreamKey)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.65), in: Capsule())
+                        .padding(.top, max(topInset, 20) + 50)
+                        .allowsHitTesting(false)
+                }
             }
             .onAppear {
                 if consumePendingShort() {
