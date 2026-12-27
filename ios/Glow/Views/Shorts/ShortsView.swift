@@ -514,6 +514,23 @@ final class ShortsFeedController: ObservableObject {
         isPlaying = false
     }
 
+    /// Fully stops playback and invalidates any in-flight stream resolution so closed Shorts
+    /// can never start playing audio later in the background.
+    func stop() {
+        loadToken = UUID()
+        videoCheckTask?.cancel()
+        videoCheckTask = nil
+        clearItemObservers()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        activeID = nil
+        isPlaying = false
+        isVideoLoading = false
+        isVideoReady = false
+        confirmedVideoTrack = false
+        isImmersiveFullscreen = false
+    }
+
     func resumeIfReady() {
         guard player.currentItem != nil, playbackErrorMessage == nil else { return }
         player.isMuted = isMuted
@@ -622,7 +639,7 @@ struct ShortsView: View {
                                 if isOverlayMode {
                                     onDismissOverlay?()
                                 } else {
-                                    controller.pause()
+                                    controller.stop()
                                     player.returnFromShortsTick += 1
                                 }
                             } label: {
@@ -717,7 +734,7 @@ struct ShortsView: View {
                 if selected {
                     controller.activateTab(player: player, store: store, neuro: neuro)
                 } else if !controller.isPiPActive {
-                    controller.pause()
+                    controller.stop()
                 }
             }
             .onChange(of: store.profileRevision) { _, _ in
@@ -734,7 +751,7 @@ struct ShortsView: View {
             }
             .onDisappear {
                 if !isOverlayMode && !controller.isPiPActive {
-                    controller.pause()
+                    controller.stop()
                 }
             }
             .simultaneousGesture(
@@ -742,7 +759,7 @@ struct ShortsView: View {
                     .onEnded { value in
                         guard !isOverlayMode else { return }
                         if value.startLocation.x < 36 && value.translation.width > 75 && abs(value.translation.width) > abs(value.translation.height) * 1.3 {
-                            controller.pause()
+                            controller.stop()
                             player.returnFromShortsTick += 1
                         }
                     }
@@ -1246,13 +1263,14 @@ private struct ShortCardView: View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(tint)
-                    .frame(width: 42, height: 42)
-                    .background(Color.black.opacity(0.45), in: Circle())
+                    .shadow(color: Color.black.opacity(0.65), radius: 4, y: 1)
+                    .frame(width: 40, height: 36)
                 Text(label)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white)
+                    .shadow(color: Color.black.opacity(0.75), radius: 3, y: 1)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }

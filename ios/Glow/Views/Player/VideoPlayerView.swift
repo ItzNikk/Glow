@@ -9,10 +9,14 @@ struct VideoPlayerView: View {
     @EnvironmentObject private var downloads: DownloadManager
     @Environment(\.dismiss) private var dismiss
 
+    private enum InlinePanel {
+        case none, comments, description
+    }
+
     @State private var togglePiP: Bool = false
-    @State private var showComments: Bool = false
+    @State private var inlinePanel: InlinePanel = .none
+    @State private var commentSortNewest: Bool = false
     @State private var showQualityPicker: Bool = false
-    @State private var showDescription: Bool = false
     @State private var showSummary: Bool = false
     @State private var isScrubbing: Bool = false
     @State private var scrubValue: Double = 0
@@ -85,58 +89,53 @@ struct VideoPlayerView: View {
                     }
 
                     if !showFull {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 14) {
-                                if let video {
-                                    // Exact Phase 3 order: title → views & date → channel row → action pills → comments preview → Up Next
-                                    titleAndMeta(video)
-                                    channelRow(video)
-                                    actionBar(video)
+                        if inlinePanel == .comments {
+                            inlineCommentsPanel
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        } else if inlinePanel == .description {
+                            inlineDescriptionPanel
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        } else {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 14) {
+                                    if let video {
+                                        // Exact YouTube order: title → views & date → channel row → action pills → comments preview → Up Next
+                                        titleAndMeta(video)
+                                        channelRow(video)
+                                        actionBar(video)
 
-                                    if let toast = player.activeSponsorToast {
-                                        Text(toast)
-                                            .font(.caption.weight(.semibold))
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 6)
-                                            .background(Color(.secondarySystemBackground), in: Capsule())
-                                    }
+                                        if let toast = player.activeSponsorToast {
+                                            Text(toast)
+                                                .font(.caption.weight(.semibold))
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .background(Color(.secondarySystemBackground), in: Capsule())
+                                        }
 
-                                    if !activeChapters.isEmpty || player.currentVideo != nil {
-                                        chaptersStrip
-                                    }
+                                        if !activeChapters.isEmpty || player.currentVideo != nil {
+                                            chaptersStrip
+                                        }
 
-                                    commentsPreviewCard
+                                        commentsPreviewCard
 
-                                    if !player.relatedVideos.isEmpty {
-                                        relatedSection
+                                        if !player.relatedVideos.isEmpty {
+                                            relatedSection
+                                        }
                                     }
                                 }
+                                .padding(.horizontal, 14)
+                                .padding(.top, 12)
+                                .padding(.bottom, 32)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.top, 12)
-                            .padding(.bottom, 32)
+                            .glowProgressiveEdgeBlur(.top, enabled: store.settings.progressiveBlurEnabled)
                         }
-                        .glowProgressiveEdgeBlur(.top, enabled: store.settings.progressiveBlurEnabled)
                     }
                 }
                 .background(showFull ? Color.black : Color(.systemBackground))
+                .animation(.easeOut(duration: 0.18), value: inlinePanel)
                 .statusBarHidden(showFull)
             }
             .toolbar(.hidden, for: .navigationBar)
-            .sheet(isPresented: $showComments) {
-                commentsSheet
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .presentationBackground(Color(.systemBackground))
-                    .presentationCornerRadius(16)
-            }
-            .sheet(isPresented: $showDescription) {
-                descriptionSheet
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .presentationBackground(Color(.systemBackground))
-                    .presentationCornerRadius(16)
-            }
             .sheet(isPresented: $showQualityPicker) {
                 VideoSettingsSheet(
                     fillMode: $fillMode,
@@ -176,6 +175,7 @@ struct VideoPlayerView: View {
                     aiChapters = []
                     aiChaptersVideoID = newID ?? ""
                     isGeneratingChapters = false
+                    inlinePanel = .none
                 }
             }
             .onAppear {
@@ -638,7 +638,7 @@ struct VideoPlayerView: View {
 
     private func titleAndMeta(_ video: VideoItem) -> some View {
         Button {
-            showDescription = true
+            inlinePanel = .description
         } label: {
             VStack(alignment: .leading, spacing: 5) {
                 Text(video.title)
@@ -826,7 +826,7 @@ struct VideoPlayerView: View {
 
     private var commentsPreviewCard: some View {
         Button {
-            showComments = true
+            inlinePanel = .comments
             Task { await player.loadCommentsIfNeeded() }
         } label: {
             VStack(alignment: .leading, spacing: 6) {
@@ -976,52 +976,86 @@ struct VideoPlayerView: View {
         }
     }
 
-    // MARK: - Solid YouTube-Style Sheets (no Liquid Glass, clickable links & timestamps)
+    // MARK: - Inline YouTube-Style Description & Comments Panels (video stays visible above!)
 
-    private var descriptionSheet: some View {
+    private var inlineDescriptionPanel: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Description")
-                    .font(.headline.weight(.bold))
-                Spacer()
+            Capsule()
+                .fill(Color.secondary.opacity(0.45))
+                .frame(width: 38, height: 4)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+
+            HStack(alignment: .top, spacing: 10) {
+                if let video {
+                    Text(video.title)
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text("Description")
+                        .font(.headline.weight(.bold))
+                    Spacer()
+                }
+
                 Button {
-                    showDescription = false
+                    inlinePanel = .none
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 30, height: 30)
-                        .background(Color(.secondarySystemBackground), in: Circle())
+                        .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close description")
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(Color(.systemBackground))
-
-            Divider()
+            .padding(.top, 4)
+            .padding(.bottom, 10)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 16) {
                     if let video {
-                        Text(video.title)
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.primary)
-
-                        let metaParts = [
-                            player.voteCounts.map { "\(GlowFormat.compactCount($0.viewCount)) views" } ?? video.viewCountText,
-                            video.publishedText,
-                            video.durationSeconds > 0 ? GlowFormat.duration(video.durationSeconds) : ""
-                        ].filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-
-                        if !metaParts.isEmpty {
-                            Text(metaParts.joined(separator: " • "))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        let resolvedName = store.resolvedChannelName(channelId: video.channelId, current: video.channelName)
+                        let resolvedAvatar = store.resolvedChannelAvatar(channelId: video.channelId, current: video.channelAvatarURL)
+                        HStack(spacing: 10) {
+                            ChannelAvatarView(
+                                channelId: video.channelId,
+                                channelName: resolvedName,
+                                avatarURL: resolvedAvatar,
+                                size: 32
+                            )
+                            Text(resolvedName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer()
                         }
+
+                        // 3-column YouTube stats row (Likes | Views | Age)
+                        HStack(spacing: 0) {
+                            statColumn(
+                                value: player.voteCounts.map { GlowFormat.compactCount($0.likes) } ?? "—",
+                                label: "Likes"
+                            )
+                            statColumn(
+                                value: player.voteCounts.map { GlowFormat.compactCount($0.viewCount) } ?? {
+                                    let stripped = video.viewCountText.replacingOccurrences(of: " views", with: "").trimmingCharacters(in: .whitespaces)
+                                    return stripped.isEmpty ? "—" : stripped
+                                }(),
+                                label: "Views"
+                            )
+                            statColumn(
+                                value: video.publishedText.isEmpty ? (video.durationSeconds > 0 ? GlowFormat.duration(video.durationSeconds) : "—") : video.publishedText.replacingOccurrences(of: " ago", with: ""),
+                                label: video.publishedText.isEmpty ? "Length" : "Ago"
+                            )
+                        }
+                        .padding(.vertical, 6)
                     }
 
+                    // Solid rounded description card with clickable links & timestamps
                     RichVideoText(
                         text: player.currentResolution?.descriptionText ?? video?.descriptionSnippet ?? "No description available."
                     ) { seconds in
@@ -1030,19 +1064,68 @@ struct VideoPlayerView: View {
                             player.player.play()
                             player.isPlaying = true
                         }
-                        showDescription = false
+                        inlinePanel = .none
                     }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    // Solid Ask / Summarize pill matching YouTube's bottom row
+                    Button {
+                        showSummary = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sparkles")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.red)
+                            Text("Summarize the video")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 28)
             }
-            .background(Color(.systemBackground))
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemBackground))
     }
 
-    private var commentsSheet: some View {
-        VStack(spacing: 0) {
+    private func statColumn(value: String, label: String) -> some View {
+        VStack(spacing: 2) {
+            Text(value)
+                .font(.headline.weight(.bold).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var inlineCommentsPanel: some View {
+        let displayedComments: [CommentItem] = commentSortNewest
+            ? player.comments.sorted { $0.publishedText.localizedStandardCompare($1.publishedText) == .orderedAscending }
+            : player.comments
+
+        return VStack(spacing: 0) {
+            Capsule()
+                .fill(Color.secondary.opacity(0.45))
+                .frame(width: 38, height: 4)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+
             HStack(spacing: 8) {
                 Text("Comments")
                     .font(.headline.weight(.bold))
@@ -1053,20 +1136,50 @@ struct VideoPlayerView: View {
                 }
                 Spacer()
                 Button {
-                    showComments = false
+                    inlinePanel = .none
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 30, height: 30)
-                        .background(Color(.secondarySystemBackground), in: Circle())
+                        .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close comments")
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(Color(.systemBackground))
+            .padding(.top, 4)
+            .padding(.bottom, 8)
+
+            // YouTube Top / Newest solid filter pills
+            HStack(spacing: 8) {
+                Button {
+                    commentSortNewest = false
+                } label: {
+                    Text("Top")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(!commentSortNewest ? Color(.systemBackground) : Color.primary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(!commentSortNewest ? Color.primary : Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    commentSortNewest = true
+                } label: {
+                    Text("Newest")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(commentSortNewest ? Color(.systemBackground) : Color.primary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(commentSortNewest ? Color.primary : Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
 
             Divider()
 
@@ -1074,36 +1187,69 @@ struct VideoPlayerView: View {
                 if player.isLoadingComments {
                     ProgressView("Loading comments…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if player.comments.isEmpty {
+                } else if displayedComments.isEmpty {
                     ContentUnavailableView("No Comments", systemImage: "bubble.right")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    List(player.comments) { comment in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(comment.author)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text(comment.publishedText)
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            RichVideoText(text: comment.text) { seconds in
-                                player.seek(to: seconds)
-                                if !player.isPlaying {
-                                    player.player.play()
-                                    player.isPlaying = true
+                    List(displayedComments) { comment in
+                        HStack(alignment: .top, spacing: 12) {
+                            ChannelAvatarView(
+                                channelId: "",
+                                channelName: comment.author,
+                                avatarURL: comment.authorAvatarURL,
+                                size: 32
+                            )
+
+                            VStack(alignment: .leading, spacing: 5) {
+                                if comment.isPinned {
+                                    Label("Pinned", systemImage: "pin.fill")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
                                 }
-                                showComments = false
-                            }
-                            if !comment.likeCountText.isEmpty {
-                                Label(comment.likeCountText, systemImage: "hand.thumbsup")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+
+                                HStack(spacing: 5) {
+                                    Text(comment.author)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    if !comment.publishedText.isEmpty {
+                                        Text("• \(comment.publishedText)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                            .lineLimit(1)
+                                    }
+                                }
+
+                                RichVideoText(text: comment.text) { seconds in
+                                    player.seek(to: seconds)
+                                    if !player.isPlaying {
+                                        player.player.play()
+                                        player.isPlaying = true
+                                    }
+                                    inlinePanel = .none
+                                }
+
+                                HStack(spacing: 16) {
+                                    if !comment.likeCountText.isEmpty {
+                                        Label(comment.likeCountText, systemImage: "hand.thumbsup")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if comment.replyCount > 0 {
+                                        Label("\(comment.replyCount)", systemImage: "bubble.left")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if comment.isCreatorHearted {
+                                        Image(systemName: "heart.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.red)
+                                    }
+                                }
+                                .padding(.top, 2)
                             }
                         }
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 6)
                         .listRowBackground(Color(.systemBackground))
                     }
                     .listStyle(.plain)
@@ -1112,6 +1258,7 @@ struct VideoPlayerView: View {
             }
             .background(Color(.systemBackground))
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemBackground))
     }
 

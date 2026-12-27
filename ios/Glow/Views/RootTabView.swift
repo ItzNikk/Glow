@@ -5,7 +5,6 @@ import LocalAuthentication
 enum GlowTab: Hashable {
     case home
     case shorts
-    case music
     case you
 }
 
@@ -32,15 +31,7 @@ struct RootTabView: View {
     var body: some View {
         ZStack {
             tabContent
-                .scaleEffect(showShortOverlay && shortOverlayExpanded ? 0.985 : 1.0)
                 .opacity(store.settings.faceIDLockEnabled && !isUnlocked ? 0 : 1)
-                .animation(.easeOut(duration: 0.22), value: shortOverlayExpanded)
-
-            if showShortOverlay {
-                shortsHeroOverlay
-                    .ignoresSafeArea()
-                    .zIndex(10)
-            }
 
             if store.settings.faceIDLockEnabled && !isUnlocked {
                 lockOverlay
@@ -68,7 +59,6 @@ struct RootTabView: View {
                 switch store.settings.defaultTab {
                 case .home: target = .home
                 case .shorts: target = .shorts
-                case .music: target = .music
                 case .you: target = .you
                 }
                 selectedTab = target
@@ -85,9 +75,8 @@ struct RootTabView: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
                 player.saveProgressNow()
-                // Only pause Shorts on background if Auto-PiP is disabled (otherwise iOS kills PiP!).
                 if !store.settings.autoPiPEnabled && !shortsController.isPiPActive {
-                    shortsController.pause()
+                    shortsController.stop()
                 }
                 if store.settings.faceIDLockEnabled { isUnlocked = false }
                 notifier.scheduleBackgroundRefresh()
@@ -97,40 +86,39 @@ struct RootTabView: View {
         }
         .onChange(of: player.shouldOpenShortsTab) { _, shouldOpen in
             if shouldOpen {
-                let frame = player.pendingShortSourceFrame
+                if selectedTab != .shorts {
+                    previousTab = selectedTab
+                }
                 player.pendingShortSourceFrame = nil
                 player.shouldOpenShortsTab = false
-                openShortsHeroOverlay(sourceFrame: frame)
+                // Switch directly into the Shorts tab so the bottom navigation bar stays visible (just like YouTube).
+                shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+                selectedTab = .shorts
             }
         }
         .onChange(of: player.pendingShortID) { _, newID in
-            if newID != nil && (showShortOverlay || selectedTab == .shorts) {
+            if newID != nil && selectedTab == .shorts {
                 shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
             }
         }
         .onChange(of: player.isVideoSheetPresented) { _, presented in
-            if presented && showShortOverlay {
-                dismissShortsHeroOverlay(pausePlayback: true)
+            if presented && !shortsController.isPiPActive {
+                shortsController.stop()
             }
         }
         .onChange(of: selectedTab) { _, newTab in
-            guard !showShortOverlay else { return }
             if newTab == .shorts {
                 shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
             } else if !shortsController.isPiPActive {
-                shortsController.pause()
+                shortsController.stop()
             }
         }
         .onChange(of: player.returnFromShortsTick) { _, _ in
-            if showShortOverlay {
-                dismissShortsHeroOverlay(pausePlayback: !shortsController.isPiPActive)
-            } else {
-                if !shortsController.isPiPActive {
-                    shortsController.pause()
-                }
-                withAnimation(.easeOut(duration: 0.20)) {
-                    selectedTab = previousTab == .shorts ? .home : previousTab
-                }
+            if !shortsController.isPiPActive {
+                shortsController.stop()
+            }
+            withAnimation(.easeOut(duration: 0.16)) {
+                selectedTab = previousTab == .shorts ? .home : previousTab
             }
         }
     }
@@ -160,7 +148,9 @@ struct RootTabView: View {
                         selectedTab = newTab
                         shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
                     } else {
-                        shortsController.pause()
+                        if !shortsController.isPiPActive {
+                            shortsController.stop()
+                        }
                         selectedTab = newTab
                     }
                 }
@@ -204,7 +194,7 @@ struct RootTabView: View {
         .animation(.easeOut(duration: 0.18), value: selectedTab)
     }
 
-    /// Clean 4-tab YouTube-inspired Liquid Glass navigation (no "+" button, no ads).
+    /// Clean 3-tab YouTube-inspired persistent Liquid Glass navigation (Home, Shorts, You).
     private var baseTabView: some View {
         TabView(selection: tabSelectionBinding) {
             Tab("Home", systemImage: "house.fill", value: GlowTab.home) {
@@ -216,16 +206,8 @@ struct RootTabView: View {
                 }
             }
             Tab("Shorts", systemImage: "play.square.stack.fill", value: GlowTab.shorts) {
-                ShortsView(controller: shortsController, isTabSelected: !showShortOverlay && selectedTab == .shorts)
+                ShortsView(controller: shortsController, isTabSelected: selectedTab == .shorts)
                     .toolbar(shortsController.isImmersiveFullscreen ? .hidden : .visible, for: .tabBar)
-            }
-            Tab("Music", systemImage: "music.note", value: GlowTab.music) {
-                NavigationStack {
-                    MusicView()
-                        .navigationDestination(for: AppRoute.self) { route in
-                            RouteDestinationView(route: route)
-                        }
-                }
             }
             Tab(store.isIncognito ? "Incognito" : "You", systemImage: store.isIncognito ? "eyeglasses" : "person.crop.circle.fill", value: GlowTab.you) {
                 NavigationStack {
