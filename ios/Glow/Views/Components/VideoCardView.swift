@@ -32,18 +32,14 @@ struct VideoCardView: View {
     }
 
     var body: some View {
-        Button {
-            player.playVideo(video)
-        } label: {
+        Group {
             if store.settings.feedDensity == .compact {
                 compactCard
             } else {
                 comfortableCard
             }
         }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(displayTitle), \(metadataLine)")
+        .accessibilityElement(children: .contain)
         .sheet(isPresented: $showWhySheet) {
             WhyThisVideoSheet(
                 video: video,
@@ -70,59 +66,70 @@ struct VideoCardView: View {
 
     private var comfortableCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Color.clear
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                .overlay(
-                    ZStack(alignment: .bottomTrailing) {
-                        AsyncThumbView(url: displayThumbURL, cornerRadius: edgeToEdge ? 0 : 12)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .clipped()
+            Button {
+                player.playVideo(video)
+            } label: {
+                Color.clear
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .overlay(
+                        ZStack(alignment: .bottomTrailing) {
+                            AsyncThumbView(url: displayThumbURL, cornerRadius: edgeToEdge ? 0 : 12)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .clipped()
 
-                        if !video.durationText.isEmpty {
-                            Text(video.durationText)
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(
-                                    video.isLive ? Color.red : Color.black.opacity(0.80),
-                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                )
-                                .padding(8)
-                        }
-
-                        if watchProgress > 0 {
-                            GeometryReader { geo in
-                                Rectangle()
-                                    .fill(Color.red)
-                                    .frame(width: geo.size.width * watchProgress, height: 3)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                            if !video.durationText.isEmpty {
+                                Text(video.durationText)
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        video.isLive ? Color.red : Color.black.opacity(0.80),
+                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    )
+                                    .padding(8)
                             }
-                            .allowsHitTesting(false)
+
+                            if watchProgress > 0 {
+                                GeometryReader { geo in
+                                    Rectangle()
+                                        .fill(Color.red)
+                                        .frame(width: geo.size.width * watchProgress, height: 3)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                                }
+                                .allowsHitTesting(false)
+                            }
                         }
-                    }
-                )
-                .clipShape(RoundedRectangle(cornerRadius: edgeToEdge ? 0 : 12, style: .continuous))
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: edgeToEdge ? 0 : 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
 
             HStack(alignment: .top, spacing: 11) {
-                channelAvatarView(size: 36)
+                tappableChannelAvatar(size: 36)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(displayTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignment(.leading)
+                Button {
+                    player.playVideo(video)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(displayTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .multilineTextAlignment(.leading)
 
-                    Text(metadataLine)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.92)
+                        Text(metadataLine)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.92)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.trailing, 2)
+                    .contentShape(Rectangle())
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, 2)
+                .buttonStyle(.plain)
 
                 actionMenu
             }
@@ -132,50 +139,74 @@ struct VideoCardView: View {
 
     private var compactCard: some View {
         HStack(alignment: .top, spacing: 12) {
-            ZStack(alignment: .bottomTrailing) {
-                AsyncThumbView(url: displayThumbURL, cornerRadius: 0, maxPixelSize: 380)
-                    .frame(width: 144, height: 81)
-                    .clipped()
+            Button {
+                player.playVideo(video)
+            } label: {
+                ZStack(alignment: .bottomTrailing) {
+                    AsyncThumbView(url: displayThumbURL, cornerRadius: 0, maxPixelSize: 380)
+                        .frame(width: 144, height: 81)
+                        .clipped()
 
-                if !video.durationText.isEmpty {
-                    Text(video.durationText)
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(
-                            video.isLive ? Color.red : Color.black.opacity(0.80),
-                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        )
-                        .padding(5)
-                }
-
-                if watchProgress > 0 {
-                    GeometryReader { geo in
-                        Rectangle()
-                            .fill(Color.red)
-                            .frame(width: geo.size.width * watchProgress, height: 3)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    if !video.durationText.isEmpty {
+                        Text(video.durationText)
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(
+                                video.isLive ? Color.red : Color.black.opacity(0.80),
+                                in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            )
+                            .padding(5)
                     }
-                    .allowsHitTesting(false)
+
+                    if watchProgress > 0 {
+                        GeometryReader { geo in
+                            Rectangle()
+                                .fill(Color.red)
+                                .frame(width: geo.size.width * watchProgress, height: 3)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        }
+                        .allowsHitTesting(false)
+                    }
                 }
+                .frame(width: 144, height: 81)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-            .frame(width: 144, height: 81)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(displayTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                Button {
+                    player.playVideo(video)
+                } label: {
+                    Text(displayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
 
-                HStack(spacing: 5) {
-                    channelAvatarView(size: 16)
-                    Text(store.resolvedChannelName(channelId: video.channelId, current: video.channelName))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                if !video.channelId.isEmpty {
+                    NavigationLink(value: AppRoute.channel(video.channelId, video.channelName)) {
+                        HStack(spacing: 5) {
+                            channelAvatarView(size: 16)
+                            Text(store.resolvedChannelName(channelId: video.channelId, current: video.channelName))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    HStack(spacing: 5) {
+                        channelAvatarView(size: 16)
+                        Text(store.resolvedChannelName(channelId: video.channelId, current: video.channelName))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
 
                 let statsLine = [video.viewCountText, video.publishedText]
@@ -193,6 +224,20 @@ struct VideoCardView: View {
             actionMenu
         }
         .padding(.horizontal, edgeToEdge ? 14 : 0)
+    }
+
+    @ViewBuilder
+    private func tappableChannelAvatar(size: CGFloat) -> some View {
+        if !video.channelId.isEmpty {
+            NavigationLink(value: AppRoute.channel(video.channelId, video.channelName)) {
+                channelAvatarView(size: size)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open \(store.resolvedChannelName(channelId: video.channelId, current: video.channelName)) channel")
+        } else {
+            channelAvatarView(size: size)
+        }
     }
 
     private var actionMenu: some View {

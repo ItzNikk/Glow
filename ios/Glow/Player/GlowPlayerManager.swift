@@ -384,11 +384,16 @@ final class GlowPlayerManager: ObservableObject {
     ) {
         statusObservation?.invalidate()
         var options: [String: Any] = [:]
-        if let userAgent, !userAgent.isEmpty, !url.isFileURL {
-            options["AVURLAssetHTTPHeaderFieldsKey"] = ["User-Agent": userAgent]
+        if !url.isFileURL {
+            options[AVURLAssetAllowsExpensiveNetworkAccessKey] = true
+            options[AVURLAssetAllowsConstrainedNetworkAccessKey] = true
+            if let userAgent, !userAgent.isEmpty {
+                options["AVURLAssetHTTPHeaderFieldsKey"] = ["User-Agent": userAgent]
+            }
         }
         let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
         let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 0
         applyQualityCap(qualityCap, to: item)
 
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
@@ -429,11 +434,16 @@ final class GlowPlayerManager: ObservableObject {
 
     private func applyQualityCap(_ cap: VideoQualityCap, to item: AVPlayerItem) {
         if cap == .auto {
+            // Explicitly allow high-bitrate HD/4K HLS variants even on 5G / cellular networks.
             item.preferredMaximumResolution = .zero
-            item.preferredPeakBitRate = 0
+            item.preferredMaximumResolutionForExpensiveNetworks = .zero
+            item.preferredPeakBitRate = 30_000_000
+            item.preferredPeakBitRateForExpensiveNetworks = 20_000_000
         } else {
             item.preferredMaximumResolution = cap.maxResolution
+            item.preferredMaximumResolutionForExpensiveNetworks = cap.maxResolution
             item.preferredPeakBitRate = cap.peakBitRate
+            item.preferredPeakBitRateForExpensiveNetworks = cap.peakBitRate
         }
     }
 
@@ -502,6 +512,31 @@ final class GlowPlayerManager: ObservableObject {
                         isHLS: true
                     )
                 )
+            }
+
+            // Auto-select the creator's Original audio track rather than auto-dubbed/translated tracks.
+            let preferredOriginalEntry: (key: String, opt: AVMediaSelectionOption)? = {
+                if let explicit = map.first(where: { $0.value.displayName.lowercased().contains("original") }) {
+                    return explicit
+                }
+                if let def = group.defaultOption,
+                   let match = map.first(where: { $0.value == def && !$0.value.displayName.lowercased().contains("dub") && !$0.value.displayName.lowercased().contains("translated") }) {
+                    return match
+                }
+                return nil
+            }()
+
+            if let target = preferredOriginalEntry, selectedOpt != target.opt {
+                item.select(target.opt, in: group)
+                for idx in choices.indices {
+                    choices[idx] = AudioTrackChoice(
+                        id: choices[idx].id,
+                        displayName: choices[idx].displayName,
+                        isOriginal: choices[idx].isOriginal,
+                        isSelected: choices[idx].id == target.key,
+                        isHLS: choices[idx].isHLS
+                    )
+                }
             }
 
             // Sort explicit "Original" first, then selected, then alphabetical.

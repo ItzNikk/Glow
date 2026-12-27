@@ -1,4 +1,5 @@
 import SwiftUI
+import AVKit
 import LocalAuthentication
 
 enum GlowTab: Hashable {
@@ -174,14 +175,26 @@ struct RootTabView: View {
                 .glowTabBarMinimize()
 
             if player.currentVideo != nil &&
+                player.isAudioMode &&
                 selectedTab != .shorts &&
                 !showShortOverlay &&
                 !player.isVideoSheetPresented &&
                 !player.isMusicSheetPresented {
                 FloatingMiniPlayer()
                     .transition(.asymmetric(
-                        insertion: .scale(scale: 0.92).combined(with: .opacity),
-                        removal: .scale(scale: 0.94).combined(with: .opacity)
+                        insertion: .scale(scale: 0.94).combined(with: .opacity),
+                        removal: .scale(scale: 0.96).combined(with: .opacity)
+                    ))
+            } else if player.currentVideo != nil &&
+                        !AVPictureInPictureController.isPictureInPictureSupported() &&
+                        selectedTab != .shorts &&
+                        !showShortOverlay &&
+                        !player.isVideoSheetPresented &&
+                        !player.isMusicSheetPresented {
+                FloatingMiniPlayer()
+                    .transition(.asymmetric(
+                        insertion: .scale(scale: 0.94).combined(with: .opacity),
+                        removal: .scale(scale: 0.96).combined(with: .opacity)
                     ))
             }
         }
@@ -204,6 +217,7 @@ struct RootTabView: View {
             }
             Tab("Shorts", systemImage: "play.square.stack.fill", value: GlowTab.shorts) {
                 ShortsView(controller: shortsController, isTabSelected: !showShortOverlay && selectedTab == .shorts)
+                    .toolbar(shortsController.isImmersiveFullscreen ? .hidden : .visible, for: .tabBar)
             }
             Tab("Music", systemImage: "music.note", value: GlowTab.music) {
                 NavigationStack {

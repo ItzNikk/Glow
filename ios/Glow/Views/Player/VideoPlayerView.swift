@@ -30,6 +30,9 @@ struct VideoPlayerView: View {
     @State private var dragOffsetY: CGFloat = 0
     @State private var isScreenLocked: Bool = false
     @State private var showUnlockChip: Bool = false
+    @State private var aiChapters: [ChapterItem] = []
+    @State private var aiChaptersVideoID: String = ""
+    @State private var isGeneratingChapters: Bool = false
 
     private var video: VideoItem? { player.currentVideo }
 
@@ -98,7 +101,7 @@ struct VideoPlayerView: View {
                                             .background(Color(.secondarySystemBackground), in: Capsule())
                                     }
 
-                                    if !player.chapters.isEmpty {
+                                    if !activeChapters.isEmpty || player.currentVideo != nil {
                                         chaptersStrip
                                     }
 
@@ -117,19 +120,22 @@ struct VideoPlayerView: View {
                     }
                 }
                 .background(showFull ? Color.black : Color(.systemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: dragCornerRadius, style: .continuous))
-                .scaleEffect(dragScale, anchor: .center)
-                .offset(y: clampedDrag)
                 .statusBarHidden(showFull)
             }
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showComments) {
                 commentsSheet
                     .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackground(Color(.systemBackground))
+                    .presentationCornerRadius(16)
             }
             .sheet(isPresented: $showDescription) {
                 descriptionSheet
                     .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackground(Color(.systemBackground))
+                    .presentationCornerRadius(16)
             }
             .sheet(isPresented: $showQualityPicker) {
                 VideoSettingsSheet(
@@ -147,14 +153,29 @@ struct VideoPlayerView: View {
                     VideoSummarySheet(
                         video: video,
                         descriptionText: player.currentResolution?.descriptionText ?? video.descriptionSnippet,
-                        chapters: player.chapters,
-                        topComments: Array(player.comments.prefix(8))
+                        chapters: activeChapters,
+                        topComments: Array(player.comments.prefix(8)),
+                        onChaptersGenerated: { generated in
+                            if player.currentVideo?.id == video.id {
+                                aiChapters = generated
+                                aiChaptersVideoID = video.id
+                            }
+                        }
                     )
+                    .id(video.id)
                     .environmentObject(player)
                     .environmentObject(store)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
                     .presentationBackground(Color(.systemBackground))
+                    .presentationCornerRadius(16)
+                }
+            }
+            .onChange(of: player.currentVideo?.id) { _, newID in
+                if aiChaptersVideoID != newID {
+                    aiChapters = []
+                    aiChaptersVideoID = newID ?? ""
+                    isGeneratingChapters = false
                 }
             }
             .onAppear {
@@ -291,7 +312,7 @@ struct VideoPlayerView: View {
                     }
                 if showUnlockChip {
                     Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        withAnimation(.easeOut(duration: 0.18)) {
                             isScreenLocked = false
                             showUnlockChip = false
                             controlsVisible = true
@@ -334,27 +355,27 @@ struct VideoPlayerView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
         .gesture(
-            DragGesture(minimumDistance: 24)
+            DragGesture(minimumDistance: 20)
                 .onChanged { value in
                     guard !isFull, !isScreenLocked else { return }
                     let isEdgeBack = value.startLocation.x < 34 && value.translation.width > 0 && abs(value.translation.width) > abs(value.translation.height)
                     let isSwipeDown = value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width)
-                    if isSwipeDown {
-                        dragOffsetY = value.translation.height
-                    } else if isEdgeBack {
-                        dragOffsetY = value.translation.width * 0.65
+                    if isSwipeDown || isEdgeBack {
+                        dragOffsetY = max(0, isSwipeDown ? value.translation.height : value.translation.width * 0.65)
                     }
                 }
                 .onEnded { value in
                     guard !isFull, !isScreenLocked else { return }
-                    let edgeBackDone = value.startLocation.x < 34 && value.translation.width > 80
-                    if value.translation.height > 110 || edgeBackDone {
-                        // Dismiss into floating mini player while keeping AVPlayer alive.
+                    let edgeBackDone = value.startLocation.x < 34 && value.translation.width > 70
+                    let swipeDownDone = value.translation.height > 65 || value.predictedEndTranslation.height > 140
+                    if swipeDownDone || edgeBackDone {
                         GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                        dismiss()
-                    }
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                         dragOffsetY = 0
+                        minimizeToNativePiP()
+                    } else {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            dragOffsetY = 0
+                        }
                     }
                 }
         )
@@ -363,6 +384,18 @@ struct VideoPlayerView: View {
             return AnyView(content.frame(width: containerSize.width, height: containerSize.height))
         } else {
             return AnyView(content.aspectRatio(16.0 / 9.0, contentMode: .fit))
+        }
+    }
+
+    private func minimizeToNativePiP() {
+        if AVPictureInPictureController.isPictureInPictureSupported() && player.isPlaying {
+            togglePiP = true
+            // Give UIKit a beat to trigger AVPictureInPictureController before dismissing the fullScreenCover.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                dismiss()
+            }
+        } else {
+            dismiss()
         }
     }
 
@@ -380,7 +413,7 @@ struct VideoPlayerView: View {
                             setOrientation(.portrait)
                         } else {
                             GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                            dismiss()
+                            minimizeToNativePiP()
                         }
                     } label: {
                         Image(systemName: "chevron.down")
@@ -835,30 +868,99 @@ struct VideoPlayerView: View {
         .buttonStyle(.plain)
     }
 
+    private var activeChapters: [ChapterItem] {
+        if !player.chapters.isEmpty {
+            return player.chapters
+        }
+        if let id = player.currentVideo?.id, id == aiChaptersVideoID {
+            return aiChapters
+        }
+        return []
+    }
+
     private var chaptersStrip: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Chapters")
-                .font(.subheadline.bold())
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(player.chapters) { chapter in
-                        Button {
-                            player.seek(to: chapter.startSeconds)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(chapter.title)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                Text(GlowFormat.duration(chapter.startSeconds))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+            HStack {
+                Text(player.chapters.isEmpty && !activeChapters.isEmpty ? "AI Chapters" : "Chapters")
+                    .font(.subheadline.bold())
+                Spacer()
+                if player.chapters.isEmpty, let video {
+                    Button {
+                        generateAIChapters(for: video)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isGeneratingChapters {
+                                ProgressView()
+                                    .scaleEffect(0.7)
+                            } else {
+                                Image(systemName: "sparkles")
+                                    .font(.caption2.weight(.bold))
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            Text(activeChapters.isEmpty ? "Create AI Chapters" : "Regenerate")
+                                .font(.caption.weight(.semibold))
                         }
-                        .buttonStyle(.plain)
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .disabled(isGeneratingChapters)
+                }
+            }
+
+            if !activeChapters.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(activeChapters) { chapter in
+                            Button {
+                                player.seek(to: chapter.startSeconds)
+                                if !player.isPlaying {
+                                    player.player.play()
+                                    player.isPlaying = true
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(chapter.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(GlowFormat.duration(chapter.startSeconds))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.blue)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func generateAIChapters(for video: VideoItem) {
+        guard !isGeneratingChapters else { return }
+        isGeneratingChapters = true
+        let targetID = video.id
+        let desc = player.currentResolution?.descriptionText ?? video.descriptionSnippet
+        let lang = store.settings.languageCode
+        let aiEnabled = store.settings.appleAIEnabled
+
+        Task {
+            let generated = await VideoSummarizerService.shared.generateChapters(
+                video: video,
+                description: desc,
+                appleAIEnabled: aiEnabled,
+                preferredLanguage: lang
+            )
+            await MainActor.run {
+                isGeneratingChapters = false
+                if player.currentVideo?.id == targetID && !generated.isEmpty {
+                    aiChapters = generated
+                    aiChaptersVideoID = targetID
                 }
             }
         }
@@ -874,55 +976,143 @@ struct VideoPlayerView: View {
         }
     }
 
-    // MARK: - Sheets
+    // MARK: - Solid YouTube-Style Sheets (no Liquid Glass, clickable links & timestamps)
 
     private var descriptionSheet: some View {
-        NavigationStack {
-            ScrollView {
-                Text(player.currentResolution?.descriptionText ?? video?.descriptionSnippet ?? "No description available.")
-                    .font(.subheadline)
-                    .padding()
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(spacing: 0) {
+            HStack {
+                Text("Description")
+                    .font(.headline.weight(.bold))
+                Spacer()
+                Button {
+                    showDescription = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 30)
+                        .background(Color(.secondarySystemBackground), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close description")
             }
-            .navigationTitle("Description")
-            .navigationBarTitleDisplayMode(.inline)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(Color(.systemBackground))
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let video {
+                        Text(video.title)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+
+                        let metaParts = [
+                            player.voteCounts.map { "\(GlowFormat.compactCount($0.viewCount)) views" } ?? video.viewCountText,
+                            video.publishedText,
+                            video.durationSeconds > 0 ? GlowFormat.duration(video.durationSeconds) : ""
+                        ].filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+
+                        if !metaParts.isEmpty {
+                            Text(metaParts.joined(separator: " • "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    RichVideoText(
+                        text: player.currentResolution?.descriptionText ?? video?.descriptionSnippet ?? "No description available."
+                    ) { seconds in
+                        player.seek(to: seconds)
+                        if !player.isPlaying {
+                            player.player.play()
+                            player.isPlaying = true
+                        }
+                        showDescription = false
+                    }
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(Color(.systemBackground))
         }
+        .background(Color(.systemBackground))
     }
 
     private var commentsSheet: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Comments")
+                    .font(.headline.weight(.bold))
+                if !player.comments.isEmpty {
+                    Text("\(player.comments.count)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    showComments = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 30)
+                        .background(Color(.secondarySystemBackground), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close comments")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(Color(.systemBackground))
+
+            Divider()
+
             Group {
                 if player.isLoadingComments {
                     ProgressView("Loading comments…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if player.comments.isEmpty {
                     ContentUnavailableView("No Comments", systemImage: "bubble.right")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List(player.comments) { comment in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text(comment.author)
                                     .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
                                 Spacer()
                                 Text(comment.publishedText)
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(.tertiary)
                             }
-                            Text(comment.text)
-                                .font(.subheadline)
+                            RichVideoText(text: comment.text) { seconds in
+                                player.seek(to: seconds)
+                                if !player.isPlaying {
+                                    player.player.play()
+                                    player.isPlaying = true
+                                }
+                                showComments = false
+                            }
                             if !comment.likeCountText.isEmpty {
                                 Label(comment.likeCountText, systemImage: "hand.thumbsup")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 4)
+                        .listRowBackground(Color(.systemBackground))
                     }
                     .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
                 }
             }
-            .navigationTitle("Comments")
-            .navigationBarTitleDisplayMode(.inline)
+            .background(Color(.systemBackground))
         }
+        .background(Color(.systemBackground))
     }
 
     // MARK: - Gesture & Control Helpers
@@ -995,6 +1185,7 @@ private struct VideoSummarySheet: View {
     let descriptionText: String
     let chapters: [ChapterItem]
     let topComments: [CommentItem]
+    var onChaptersGenerated: (([ChapterItem]) -> Void)? = nil
 
     @EnvironmentObject private var player: GlowPlayerManager
     @EnvironmentObject private var store: LocalStore
@@ -1005,7 +1196,6 @@ private struct VideoSummarySheet: View {
         ("Key moments", "clock", "List the key moments in this video with exact timestamps in [M:SS] format."),
         ("Takeaways", "checklist", "What are the main takeaways from this video? Include timestamps where relevant."),
         ("Explain simply", "lightbulb", "Explain the core topic of this video in simple, easy-to-understand terms."),
-        ("Chapters", "list.bullet", "Break this video down into chapters or sections with exact [M:SS] timestamps."),
         ("Pros & cons", "arrow.left.arrow.right", "What are the pros and cons, trade-offs, or caveats discussed in this video?")
     ]
 
@@ -1014,6 +1204,7 @@ private struct VideoSummarySheet: View {
     @State private var isLoading = true
     @State private var question = ""
     @State private var isAsking = false
+    @State private var isCreatingChapters = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1062,6 +1253,20 @@ private struct VideoSummarySheet: View {
             if !isLoading && result != nil {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
+                        Button {
+                            GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                            createChaptersInChat()
+                        } label: {
+                            Label(isCreatingChapters ? "Creating…" : "AI Chapters", systemImage: "list.bullet.rectangle")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(Color(.tertiarySystemBackground), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isAsking || isCreatingChapters)
+
                         ForEach(Self.quickActions, id: \.label) { action in
                             Button {
                                 GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
@@ -1218,15 +1423,21 @@ private struct VideoSummarySheet: View {
             .background(Color(.secondarySystemBackground))
         }
         .background(Color(.systemBackground))
-        .task {
+        .task(id: video.id) {
+            result = nil
+            messages = []
+            question = ""
+            isAsking = false
             isLoading = true
             let summary = await VideoSummarizerService.shared.summarize(
                 video: video,
                 description: descriptionText,
                 chapters: chapters,
                 topComments: topComments,
-                appleAIEnabled: store.settings.appleAIEnabled
+                appleAIEnabled: store.settings.appleAIEnabled,
+                preferredLanguage: store.settings.languageCode
             )
+            guard !Task.isCancelled else { return }
             result = summary
 
             var initialText = summary.summaryText
@@ -1238,6 +1449,30 @@ private struct VideoSummarySheet: View {
                 SummaryChatMessage(isUser: false, text: initialText, timestamps: chips)
             ]
             isLoading = false
+        }
+    }
+
+    private func createChaptersInChat() {
+        guard !isCreatingChapters else { return }
+        isCreatingChapters = true
+        messages.append(SummaryChatMessage(isUser: true, text: "Create chapters for this video", timestamps: []))
+
+        Task {
+            let generated = await VideoSummarizerService.shared.generateChapters(
+                video: video,
+                description: descriptionText,
+                appleAIEnabled: store.settings.appleAIEnabled,
+                preferredLanguage: store.settings.languageCode
+            )
+            isCreatingChapters = false
+            guard !generated.isEmpty else {
+                messages.append(SummaryChatMessage(isUser: false, text: "I couldn't generate chapters from this video's context yet.", timestamps: []))
+                return
+            }
+            onChaptersGenerated?(generated)
+            let formatted = generated.map { "• [\(GlowFormat.duration($0.startSeconds))] \($0.title)" }.joined(separator: "\n")
+            let chips = generated.map { TimestampChip(label: GlowFormat.duration($0.startSeconds), seconds: $0.startSeconds) }
+            messages.append(SummaryChatMessage(isUser: false, text: "Created \(generated.count) chapters:\n\n\(formatted)", timestamps: chips))
         }
     }
 
@@ -1325,6 +1560,7 @@ private struct VideoSummarySheet: View {
             let answer = await VideoSummarizerService.shared.ask(
                 question: q,
                 videoTitle: video.title,
+                videoId: video.id,
                 context: ctx,
                 history: historyTurns,
                 appleAIEnabled: store.settings.appleAIEnabled
@@ -1333,6 +1569,66 @@ private struct VideoSummarySheet: View {
             messages.append(SummaryChatMessage(isUser: false, text: answer, timestamps: chips))
             isAsking = false
         }
+    }
+}
+
+/// Renders description and comment text with clickable web URLs AND clickable `[M:SS]` / `M:SS` timestamps.
+private struct RichVideoText: View {
+    let text: String
+    let onSeek: (Double) -> Void
+
+    var body: some View {
+        Text(attributedText)
+            .font(.subheadline)
+            .lineSpacing(3)
+            .foregroundStyle(.primary)
+            .tint(.blue)
+            .textSelection(.enabled)
+            .environment(\.openURL, OpenURLAction { url in
+                if url.scheme == "glowseek",
+                   let host = url.host,
+                   let secs = Double(host) {
+                    onSeek(secs)
+                    return .handled
+                }
+                return .systemAction
+            })
+    }
+
+    private var attributedText: AttributedString {
+        var result = AttributedString(text)
+        let nsText = text as NSString
+
+        // 1) Detect clickable http/https/www URLs
+        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+            let matches = detector.matches(in: text, options: [], range: NSRange(location: 0, length: nsText.length))
+            for match in matches.reversed() {
+                guard let url = match.url,
+                      let swiftRange = Range(match.range, in: text),
+                      let attrRange = Range(swiftRange, in: result) else { continue }
+                result[attrRange].link = url
+                result[attrRange].foregroundColor = .blue
+            }
+        }
+
+        // 2) Detect clickable timestamps (skip if already linked as a URL)
+        let tsPattern = #"\b(\d{1,2}:\d{2}(?::\d{2})?)\b"#
+        if let regex = try? NSRegularExpression(pattern: tsPattern) {
+            let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+            for match in matches.reversed() {
+                let label = nsText.substring(with: match.range(at: 1))
+                let secs = GlowFormat.parseDuration(label)
+                guard secs >= 0,
+                      let swiftRange = Range(match.range, in: text),
+                      let attrRange = Range(swiftRange, in: result),
+                      result[attrRange].link == nil,
+                      let url = URL(string: "glowseek://\(secs)") else { continue }
+                result[attrRange].link = url
+                result[attrRange].foregroundColor = .blue
+                result[attrRange].font = .subheadline.weight(.semibold).monospacedDigit()
+            }
+        }
+        return result
     }
 }
 
@@ -1417,7 +1713,7 @@ private struct VideoSettingsSheet: View {
             if subpage != .main {
                 HStack(spacing: 10) {
                     Button {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                        withAnimation(.easeOut(duration: 0.18)) {
                             subpage = .main
                         }
                     } label: {
@@ -1460,7 +1756,7 @@ private struct VideoSettingsSheet: View {
             }
         }
         .background(Color(.secondarySystemBackground))
-        .animation(.spring(response: 0.26, dampingFraction: 0.88), value: subpage)
+        .animation(.easeOut(duration: 0.18), value: subpage)
     }
 
     private var subpageTitle: String {

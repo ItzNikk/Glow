@@ -261,12 +261,12 @@ struct HomeView: View {
                     await refreshAsync()
                 }
                 .onChange(of: player.homeScrollTopTick) { _, _ in
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                    withAnimation(.easeOut(duration: 0.20)) {
                         scrollProxy.scrollTo("home-top", anchor: .top)
                     }
                 }
                 .onChange(of: player.homeRefreshTick) { _, _ in
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                    withAnimation(.easeOut(duration: 0.20)) {
                         scrollProxy.scrollTo("home-top", anchor: .top)
                     }
                     Task { await refreshAsync() }
@@ -365,7 +365,7 @@ struct HomeView: View {
                     Button {
                         if selectedCategory != tab {
                             GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
+                            withAnimation(.easeOut(duration: 0.18)) {
                                 selectedCategory = tab
                             }
                             restoreFromCache(for: tab)

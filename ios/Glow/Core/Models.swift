@@ -537,12 +537,12 @@ enum VideoQualityCap: String, Codable, CaseIterable, Identifiable {
     var peakBitRate: Double {
         switch self {
         case .auto: return 0
-        case .q2160p: return 22_000_000
-        case .q1440p: return 12_000_000
-        case .q1080p: return 6_500_000
-        case .q720p: return 3_200_000
-        case .q480p: return 1_500_000
-        case .q360p: return 800_000
+        case .q2160p: return 32_000_000
+        case .q1440p: return 18_000_000
+        case .q1080p: return 10_000_000
+        case .q720p: return 5_000_000
+        case .q480p: return 2_000_000
+        case .q360p: return 1_000_000
         case .audioOnly: return 192_000
         }
     }

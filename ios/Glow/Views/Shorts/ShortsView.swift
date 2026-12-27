@@ -26,6 +26,8 @@ final class ShortsFeedController: ObservableObject {
     @Published var isVideoReady = false
     @Published var isMuted = false
     @Published var isPiPActive = false
+    @Published var isImmersiveFullscreen = false
+    @Published var activeQualityCap: VideoQualityCap = LocalStore.shared.settings.preferredQuality
     @Published var activeID: String?
     @Published var activeStreamKey: String = ""
     @Published var streamDebugInfo: String?
@@ -366,21 +368,17 @@ final class ShortsFeedController: ObservableObject {
         currentOptionIsHLS = option.isHLS
         activeStreamKey = "\(option.clientName)-\(option.isHLS ? "HLS" : "MP4")-\(candidateIndex)"
 
-        let options: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": option.userAgent]]
+        let options: [String: Any] = [
+            "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": option.userAgent],
+            AVURLAssetAllowsExpensiveNetworkAccessKey: true,
+            AVURLAssetAllowsConstrainedNetworkAccessKey: true
+        ]
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
         // Use system-optimal buffering (0) and uncapped peak bitrate on Auto so HLS selects
         // crisp full-resolution vertical video (1080p+) instead of locking onto a low ABR rung.
         item.preferredForwardBufferDuration = 0
-        let cap = LocalStore.shared.settings.preferredQuality
-        if cap == .auto || cap == .audioOnly {
-            item.preferredMaximumResolution = .zero
-            item.preferredPeakBitRate = 0
-        } else {
-            let maxEdge = max(cap.maxResolution.width, cap.maxResolution.height)
-            item.preferredMaximumResolution = CGSize(width: maxEdge, height: maxEdge)
-            item.preferredPeakBitRate = cap.peakBitRate
-        }
+        applyQualityCap(activeQualityCap, to: item)
 
         sizeObservation = item.observe(\.presentationSize, options: [.new, .initial]) { [weak self] observed, _ in
             Task { @MainActor in
@@ -426,6 +424,15 @@ final class ShortsFeedController: ObservableObject {
                     self.player.play()
                     self.isPlaying = true
 
+                    // Prefer creator's Original audio track over auto-dubbed/translated tracks on HLS Shorts.
+                    if option.isHLS,
+                       let group = try? await observed.asset.loadMediaSelectionGroup(for: .audible),
+                       let originalOpt = group.options.first(where: { $0.displayName.lowercased().contains("original") }) {
+                        if observed.currentMediaSelection.selectedMediaOption(in: group) != originalOpt {
+                            observed.select(originalOpt, in: group)
+                        }
+                    }
+
                     // Safety net: if no frame renders within 3.2s, try the next client/format automatically.
                     self.videoCheckTask?.cancel()
                     self.videoCheckTask = Task { [weak self] in
@@ -468,6 +475,32 @@ final class ShortsFeedController: ObservableObject {
         } else {
             player.play()
             isPlaying = true
+        }
+    }
+
+    func setQualityCap(_ cap: VideoQualityCap) {
+        activeQualityCap = cap
+        LocalStore.shared.settings.preferredQuality = cap
+        LocalStore.shared.save()
+        if let item = player.currentItem {
+            applyQualityCap(cap, to: item)
+        }
+    }
+
+    private func applyQualityCap(_ cap: VideoQualityCap, to item: AVPlayerItem) {
+        if cap == .auto || cap == .audioOnly {
+            // Explicitly allow crisp 1080p+/4K vertical HLS variants on both Wi-Fi and 5G/cellular.
+            item.preferredMaximumResolution = .zero
+            item.preferredMaximumResolutionForExpensiveNetworks = .zero
+            item.preferredPeakBitRate = 25_000_000
+            item.preferredPeakBitRateForExpensiveNetworks = 16_000_000
+        } else {
+            let maxEdge = max(cap.maxResolution.width, cap.maxResolution.height)
+            let squareBound = CGSize(width: maxEdge, height: maxEdge)
+            item.preferredMaximumResolution = squareBound
+            item.preferredMaximumResolutionForExpensiveNetworks = squareBound
+            item.preferredPeakBitRate = cap.peakBitRate
+            item.preferredPeakBitRateForExpensiveNetworks = cap.peakBitRate
         }
     }
 
@@ -583,6 +616,7 @@ struct ShortsView: View {
                         }
 
                         // Pinned top header aligned safely below status bar / Dynamic Island
+                        if !controller.isImmersiveFullscreen {
                         HStack(spacing: 10) {
                             Button {
                                 if isOverlayMode {
@@ -655,6 +689,8 @@ struct ShortsView: View {
                         .padding(.horizontal, 16)
                         .padding(.top, max(topInset, 20) + 6)
                         .frame(width: pageSize.width)
+                        .transition(.opacity)
+                        }
 
                         // Self-hiding diagnostic line: disappears completely once video renders!
                         if controller.shorts.isEmpty || (!controller.isVideoReady && !controller.isVideoLoading) {
@@ -839,6 +875,7 @@ private struct ShortCardView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
+            if !controller.isImmersiveFullscreen {
             // Readability scrim for white overlay labels
             LinearGradient(
                 colors: [Color.black.opacity(0.28), .clear, .clear, Color.black.opacity(0.72)],
@@ -846,6 +883,8 @@ private struct ShortCardView: View {
                 endPoint: .bottom
             )
             .allowsHitTesting(false)
+            .transition(.opacity)
+            }
 
             // Tap layer: single tap play/pause, double tap like burst
             Color.clear
@@ -856,7 +895,7 @@ private struct ShortCardView: View {
                         store.toggleFavorite(short)
                         neuro.recordLike(video: short)
                     }
-                    withAnimation(.spring(duration: 0.3)) { showLikeBurst = true }
+                    withAnimation(.easeOut(duration: 0.18)) { showLikeBurst = true }
                     Task {
                         try? await Task.sleep(nanoseconds: 650_000_000)
                         withAnimation(.easeOut(duration: 0.25)) { showLikeBurst = false }
@@ -864,7 +903,13 @@ private struct ShortCardView: View {
                 }
                 .onTapGesture(count: 1) {
                     if isActive {
-                        controller.togglePlayPause()
+                        if controller.isImmersiveFullscreen {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                controller.isImmersiveFullscreen = false
+                            }
+                        } else {
+                            controller.togglePlayPause()
+                        }
                     }
                 }
 
@@ -920,6 +965,7 @@ private struct ShortCardView: View {
             let interSpacing: CGFloat = 10
             let textColumnWidth = max(120, viewportSize.width - (horizontalPad * 2) - rightRailWidth - interSpacing)
 
+            if !controller.isImmersiveFullscreen {
             HStack(alignment: .bottom, spacing: interSpacing) {
                 VStack(alignment: .leading, spacing: 6) {
                     if !short.channelName.isEmpty {
@@ -1016,12 +1062,14 @@ private struct ShortCardView: View {
                     }
 
                     shortActionButton(
-                        icon: "arrow.up.left.and.arrow.down.right",
+                        icon: controller.isImmersiveFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                         label: "Full",
-                        accessibility: "Open Short in full video player"
+                        accessibility: "Toggle full screen Short"
                     ) {
-                        controller.pause()
-                        player.playVideo(short, forceVideoPlayer: true)
+                        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            controller.isImmersiveFullscreen.toggle()
+                        }
                     }
 
                     Menu {
@@ -1042,10 +1090,32 @@ private struct ShortCardView: View {
                         }
 
                         Button {
-                            controller.pause()
-                            player.playVideo(short, forceVideoPlayer: true)
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                controller.isImmersiveFullscreen.toggle()
+                            }
                         } label: {
-                            Label("Open in Full Player", systemImage: "play.rectangle.fill")
+                            Label(
+                                controller.isImmersiveFullscreen ? "Exit Full Screen" : "Full Screen",
+                                systemImage: controller.isImmersiveFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+                            )
+                        }
+
+                        Menu {
+                            ForEach(VideoQualityCap.allCases.filter { $0 != .audioOnly }) { cap in
+                                Button {
+                                    GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                                    controller.setQualityCap(cap)
+                                } label: {
+                                    HStack {
+                                        Text(cap.displayName)
+                                        if controller.activeQualityCap == cap {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("Quality (\(controller.activeQualityCap.shortLabel))", systemImage: "slider.horizontal.3")
                         }
 
                         if AVPictureInPictureController.isPictureInPictureSupported() {
@@ -1147,6 +1217,8 @@ private struct ShortCardView: View {
             .padding(.horizontal, horizontalPad)
             .padding(.bottom, max(bottomInset, 20) + (isOverlayMode ? 24 : 74))
             .frame(width: viewportSize.width, alignment: .bottom)
+            .transition(.opacity)
+            }
         }
         .frame(width: viewportSize.width, height: viewportSize.height)
         .clipped()

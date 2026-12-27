@@ -120,6 +120,7 @@ actor VideoSummarizerService {
     func ask(
         question: String,
         videoTitle: String,
+        videoId: String = "",
         context: String,
         history: [(isUser: Bool, text: String)] = [],
         appleAIEnabled: Bool = true
@@ -132,11 +133,12 @@ actor VideoSummarizerService {
             let model = SystemLanguageModel.default
             if model.isAvailable {
                 let recentHistory = history.suffix(6).map { turn in
-                    "\(turn.isUser ? "User" : "Assistant"): \(String(turn.text.prefix(500)))"
+                    "\(turn.isUser ? "User" : "Assistant"): \(String(turn.text.prefix(400)))"
                 }.joined(separator: "\n")
 
                 let prompt = """
                 You are a concise, sharp YouTube-style video assistant.
+                STRICT ISOLATION: Answer ONLY about the single video identified below (title: "\(videoTitle)"\(videoId.isEmpty ? "" : ", id: \(videoId)")). Do NOT reference, blend, or recall any other video or conversation.
                 Answer ONLY using the video context below. Be direct—do not start with filler like "Based on the video context", and do not repeat points.
                 Whenever you reference a specific moment, section, step, or quote, include its exact timestamp in brackets like [1:42] or [12:05] so the viewer can tap to jump directly to it. Never invent timestamps that do not appear in the context.
                 Keep your answer concise (2-5 short sentences or up to 5 tight bullet points). If the context does not answer the question, state that plainly in one sentence.
@@ -161,6 +163,122 @@ actor VideoSummarizerService {
         #endif
 
         return keywordAnswer(question: trimmed, context: context)
+    }
+
+    // MARK: - AI Chapter Generation (Strictly Per-Video)
+
+    func generateChapters(
+        video: VideoItem,
+        description: String,
+        appleAIEnabled: Bool = true,
+        preferredLanguage: String = "en"
+    ) async -> [ChapterItem] {
+        let segments = await fetchTranscriptSegments(videoId: video.id, preferredLanguage: preferredLanguage)
+        let contextText = buildFullContext(
+            video: video,
+            description: description,
+            chapters: [],
+            segments: segments,
+            topComments: [],
+            budget: 13_000
+        )
+
+        #if canImport(FoundationModels)
+        if #available(iOS 26.0, *), appleAIEnabled, !segments.isEmpty {
+            let model = SystemLanguageModel.default
+            if model.isAvailable {
+                let prompt = """
+                Create concise chapter markers for ONLY this single YouTube video ("\(video.title)", id: \(video.id)).
+                Do NOT reference any other video.
+                Rules:
+                - Start with 0:00.
+                - Create 4 to 8 chapters ordered chronologically covering the entire video.
+                - Copy real timestamps directly from the transcript below. Never invent timestamps beyond the video length.
+                - Keep each chapter title short (3 to 6 words), clear, and descriptive.
+
+                Transcript:
+                \(String(contextText.prefix(11_000)))
+
+                Format strictly as one chapter per line:
+                0:00 Intro
+                M:SS Chapter Title
+                """
+                do {
+                    let fmSession = LanguageModelSession()
+                    let response = try await fmSession.respond(to: prompt)
+                    let parsed = parseGeneratedChapters(response.content, maxDuration: Double(video.durationSeconds))
+                    if parsed.count >= 2 {
+                        return parsed
+                    }
+                } catch {
+                    // Fall through to deterministic on-device chaptering below.
+                }
+            }
+        }
+        #endif
+
+        return heuristicChapters(from: segments, durationSeconds: video.durationSeconds)
+    }
+
+    private func parseGeneratedChapters(_ raw: String, maxDuration: Double) -> [ChapterItem] {
+        let pattern = #"^\s*(?:[-•*]\s*)?\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*[-–—:]?\s*(.+?)\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        var seenSeconds = Set<Int>()
+        var chapters: [ChapterItem] = []
+
+        for line in raw.components(separatedBy: .newlines) {
+            let ns = line as NSString
+            guard let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+                  match.numberOfRanges >= 3 else { continue }
+            let ts = ns.substring(with: match.range(at: 1))
+            let title = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let secs = Double(GlowFormat.parseDuration(ts))
+            guard !title.isEmpty, secs >= 0 else { continue }
+            if maxDuration > 0 && secs >= maxDuration { continue }
+            guard seenSeconds.insert(Int(secs)).inserted else { continue }
+            chapters.append(ChapterItem(title: title, startSeconds: secs, thumbnailURL: ""))
+        }
+
+        chapters.sort { $0.startSeconds < $1.startSeconds }
+        return chapters
+    }
+
+    private func heuristicChapters(from segments: [TranscriptSegment], durationSeconds: Int) -> [ChapterItem] {
+        guard !segments.isEmpty else {
+            guard durationSeconds >= 90 else { return [] }
+            let step = max(45, durationSeconds / 4)
+            var out: [ChapterItem] = [ChapterItem(title: "Intro", startSeconds: 0, thumbnailURL: "")]
+            var t = step
+            var idx = 1
+            while t < durationSeconds - 20 && out.count < 6 {
+                out.append(ChapterItem(title: "Part \(idx + 1)", startSeconds: Double(t), thumbnailURL: ""))
+                t += step
+                idx += 1
+            }
+            return out
+        }
+
+        let targetCount = min(6, max(3, segments.count / 5))
+        var result: [ChapterItem] = []
+        var seen = Set<Int>()
+        let step = max(1, segments.count / targetCount)
+        var i = 0
+        while i < segments.count && result.count < targetCount {
+            let seg = segments[i]
+            let start = i == 0 ? 0.0 : seg.startSeconds
+            guard seen.insert(Int(start)).inserted else { i += step; continue }
+            let words = seg.text
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { $0.count >= 3 && !answerStopWords.contains($0.lowercased()) }
+                .prefix(4)
+            let rawTitle = words.joined(separator: " ").trimmingCharacters(in: .whitespaces)
+            let title = i == 0
+                ? "Intro"
+                : (rawTitle.isEmpty ? "Section \(result.count + 1)" : rawTitle.capitalized)
+            result.append(ChapterItem(title: title, startSeconds: start, thumbnailURL: ""))
+            i += step
+        }
+        return result
     }
 
     // MARK: - Context Builder (Full-Video Coverage)
