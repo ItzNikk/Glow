@@ -117,7 +117,7 @@ struct RootTabView: View {
             if !shortsController.isPiPActive {
                 shortsController.stop()
             }
-            withAnimation(.easeOut(duration: 0.16)) {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
                 selectedTab = previousTab == .shorts ? .home : previousTab
             }
         }
@@ -165,33 +165,20 @@ struct RootTabView: View {
                 .glowTabBarMinimize()
 
             if player.currentVideo != nil &&
-                player.isAudioMode &&
                 selectedTab != .shorts &&
-                !showShortOverlay &&
                 !player.isVideoSheetPresented &&
                 !player.isMusicSheetPresented {
                 FloatingMiniPlayer()
                     .transition(.asymmetric(
-                        insertion: .scale(scale: 0.94).combined(with: .opacity),
-                        removal: .scale(scale: 0.96).combined(with: .opacity)
-                    ))
-            } else if player.currentVideo != nil &&
-                        !AVPictureInPictureController.isPictureInPictureSupported() &&
-                        selectedTab != .shorts &&
-                        !showShortOverlay &&
-                        !player.isVideoSheetPresented &&
-                        !player.isMusicSheetPresented {
-                FloatingMiniPlayer()
-                    .transition(.asymmetric(
-                        insertion: .scale(scale: 0.94).combined(with: .opacity),
-                        removal: .scale(scale: 0.96).combined(with: .opacity)
+                        insertion: .scale(scale: 0.90).combined(with: .move(edge: .bottom)).combined(with: .opacity),
+                        removal: .scale(scale: 0.92).combined(with: .opacity)
                     ))
             }
         }
-        .animation(.easeOut(duration: 0.20), value: player.currentVideo?.id)
-        .animation(.easeOut(duration: 0.20), value: player.isVideoSheetPresented)
-        .animation(.easeOut(duration: 0.20), value: player.isMusicSheetPresented)
-        .animation(.easeOut(duration: 0.18), value: selectedTab)
+        .animation(.spring(response: 0.28, dampingFraction: 0.90), value: player.currentVideo?.id)
+        .animation(.spring(response: 0.26, dampingFraction: 0.90), value: player.isVideoSheetPresented)
+        .animation(.spring(response: 0.26, dampingFraction: 0.90), value: player.isMusicSheetPresented)
+        .animation(.spring(response: 0.24, dampingFraction: 0.92), value: selectedTab)
     }
 
     /// Clean 3-tab YouTube-inspired persistent Liquid Glass navigation (Home, Shorts, You).

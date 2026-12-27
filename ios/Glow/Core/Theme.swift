@@ -1,5 +1,20 @@
 import SwiftUI
 
+/// YouTube-inspired typography scale using native SF Pro with tight display tracking
+/// and clean tabular digits for counts/durations (no third-party font bundle required).
+enum GlowFont {
+    static let wordmark: Font = .system(size: 21, weight: .heavy, design: .default)
+    static let channelTitle: Font = .system(size: 25, weight: .bold, design: .default)
+    static let sectionTitle: Font = .system(size: 19, weight: .bold, design: .default)
+    static let playerTitle: Font = .system(size: 18, weight: .bold, design: .default)
+    static let videoTitle: Font = .system(size: 15, weight: .semibold, design: .default)
+    static let body: Font = .system(size: 14, weight: .regular, design: .default)
+    static let button: Font = .system(size: 14, weight: .semibold, design: .default)
+    static let tab: Font = .system(size: 14.5, weight: .semibold, design: .default)
+    static let meta: Font = .system(size: 12.5, weight: .regular, design: .default)
+    static let badge: Font = .system(size: 11, weight: .bold, design: .default)
+}
+
 extension GlowAccentChoice {
     var overrideColor: Color? {
         switch self {

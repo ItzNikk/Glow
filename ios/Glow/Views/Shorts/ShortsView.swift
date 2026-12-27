@@ -488,12 +488,16 @@ final class ShortsFeedController: ObservableObject {
     }
 
     private func applyQualityCap(_ cap: VideoQualityCap, to item: AVPlayerItem) {
+        if #available(iOS 15.0, *) {
+            // Never start HLS Shorts on the lowest/first playlist rung (e.g. 240p/360p).
+            item.startsOnFirstEligibleVariant = false
+        }
         if cap == .auto || cap == .audioOnly {
-            // Explicitly allow crisp 1080p+/4K vertical HLS variants on both Wi-Fi and 5G/cellular.
+            // 0 = uncapped native ABR across both Wi-Fi and 5G/cellular.
             item.preferredMaximumResolution = .zero
             item.preferredMaximumResolutionForExpensiveNetworks = .zero
-            item.preferredPeakBitRate = 25_000_000
-            item.preferredPeakBitRateForExpensiveNetworks = 16_000_000
+            item.preferredPeakBitRate = 0
+            item.preferredPeakBitRateForExpensiveNetworks = 0
         } else {
             let maxEdge = max(cap.maxResolution.width, cap.maxResolution.height)
             let squareBound = CGSize(width: maxEdge, height: maxEdge)
@@ -813,7 +817,7 @@ struct ShortsView: View {
                     guard target != current, controller.shorts.indices.contains(target) else { return }
                     let targetID = controller.shorts[target].id
                     GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                    withAnimation(.easeOut(duration: 0.22)) {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
                         controller.selectShort(id: targetID, mainPlayer: player, store: store, neuro: neuro)
                     }
                 }

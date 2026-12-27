@@ -113,14 +113,15 @@ struct VideoCardView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(displayTitle)
-                            .font(.subheadline.weight(.semibold))
+                            .font(GlowFont.videoTitle)
+                            .tracking(-0.15)
                             .foregroundStyle(.primary)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                             .multilineTextAlignment(.leading)
 
                         Text(metadataLine)
-                            .font(.caption)
+                            .font(GlowFont.meta)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                             .minimumScaleFactor(0.92)

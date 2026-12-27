@@ -433,12 +433,16 @@ final class GlowPlayerManager: ObservableObject {
     }
 
     private func applyQualityCap(_ cap: VideoQualityCap, to item: AVPlayerItem) {
+        if #available(iOS 15.0, *) {
+            // Never start HLS on the lowest/first playlist rung (e.g. 240p/360p).
+            item.startsOnFirstEligibleVariant = false
+        }
         if cap == .auto {
-            // Explicitly allow high-bitrate HD/4K HLS variants even on 5G / cellular networks.
+            // 0 = uncapped native ABR across both Wi-Fi and 5G/cellular.
             item.preferredMaximumResolution = .zero
             item.preferredMaximumResolutionForExpensiveNetworks = .zero
-            item.preferredPeakBitRate = 30_000_000
-            item.preferredPeakBitRateForExpensiveNetworks = 20_000_000
+            item.preferredPeakBitRate = 0
+            item.preferredPeakBitRateForExpensiveNetworks = 0
         } else {
             item.preferredMaximumResolution = cap.maxResolution
             item.preferredMaximumResolutionForExpensiveNetworks = cap.maxResolution

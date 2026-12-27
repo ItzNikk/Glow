@@ -315,8 +315,8 @@ struct HomeView: View {
                         .foregroundStyle(.white)
                 }
                 Text("Glow")
-                    .font(.title3.weight(.heavy))
-                    .tracking(-0.4)
+                    .font(GlowFont.wordmark)
+                    .tracking(-0.6)
             }
 
             Spacer()

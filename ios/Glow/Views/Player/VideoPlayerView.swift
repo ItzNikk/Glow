@@ -34,6 +34,7 @@ struct VideoPlayerView: View {
     @State private var dragOffsetY: CGFloat = 0
     @State private var isScreenLocked: Bool = false
     @State private var showUnlockChip: Bool = false
+    @State private var channelSheetInfo: ChannelInfo? = nil
     @State private var aiChapters: [ChapterItem] = []
     @State private var aiChaptersVideoID: String = ""
     @State private var isGeneratingChapters: Bool = false
@@ -45,6 +46,7 @@ struct VideoPlayerView: View {
             GeometryReader { geo in
                 let isLandscape = geo.size.width > geo.size.height
                 let showFull = isFullscreen || isLandscape
+                let clampedDrag = showFull ? 0 : max(0, dragOffsetY)
 
                 VStack(spacing: 0) {
                     videoViewport(isFull: showFull, containerSize: geo.size)
@@ -129,7 +131,8 @@ struct VideoPlayerView: View {
                     }
                 }
                 .background(showFull ? Color.black : Color(.systemBackground))
-                .animation(.easeOut(duration: 0.18), value: inlinePanel)
+                .offset(y: clampedDrag)
+                .animation(.spring(response: 0.24, dampingFraction: 0.90), value: inlinePanel)
                 .statusBarHidden(showFull)
             }
             .toolbar(.hidden, for: .navigationBar)
@@ -166,6 +169,20 @@ struct VideoPlayerView: View {
                     .presentationBackground(Color(.systemBackground))
                     .presentationCornerRadius(16)
                 }
+            }
+            .sheet(item: $channelSheetInfo) { info in
+                NavigationStack {
+                    ChannelView(channelId: info.id, fallbackName: info.name)
+                        .environmentObject(store)
+                        .environmentObject(player)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("Done") { channelSheetInfo = nil }
+                            }
+                        }
+                }
+                .presentationDragIndicator(.visible)
+                .presentationBackground(Color(.systemBackground))
             }
             .onChange(of: player.currentVideo?.id) { _, newID in
                 if aiChaptersVideoID != newID {
@@ -367,10 +384,10 @@ struct VideoPlayerView: View {
                     let swipeDownDone = value.translation.height > 65 || value.predictedEndTranslation.height > 140
                     if swipeDownDone || edgeBackDone {
                         GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                        dismiss()
                         dragOffsetY = 0
-                        minimizeToNativePiP()
                     } else {
-                        withAnimation(.easeOut(duration: 0.18)) {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
                             dragOffsetY = 0
                         }
                     }
@@ -410,7 +427,7 @@ struct VideoPlayerView: View {
                             setOrientation(.portrait)
                         } else {
                             GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                            minimizeToNativePiP()
+                            dismiss()
                         }
                     } label: {
                         Image(systemName: "chevron.down")
@@ -639,7 +656,8 @@ struct VideoPlayerView: View {
         } label: {
             VStack(alignment: .leading, spacing: 5) {
                 Text(video.title)
-                    .font(.headline)
+                    .font(GlowFont.playerTitle)
+                    .tracking(-0.25)
                     .foregroundStyle(.primary)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -680,16 +698,36 @@ struct VideoPlayerView: View {
         let resolvedName = store.resolvedChannelName(channelId: video.channelId, current: video.channelName)
         let resolvedAvatar = store.resolvedChannelAvatar(channelId: video.channelId, current: video.channelAvatarURL)
         return HStack(spacing: 10) {
-            ChannelAvatarView(
-                channelId: video.channelId,
-                channelName: resolvedName,
-                avatarURL: resolvedAvatar,
-                size: 36
-            )
+            Button {
+                guard !video.channelId.isEmpty else { return }
+                GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                channelSheetInfo = ChannelInfo(
+                    id: video.channelId,
+                    name: resolvedName,
+                    handle: "",
+                    avatarURL: resolvedAvatar,
+                    bannerURL: "",
+                    subscriberCountText: "",
+                    descriptionText: ""
+                )
+            } label: {
+                HStack(spacing: 10) {
+                    ChannelAvatarView(
+                        channelId: video.channelId,
+                        channelName: resolvedName,
+                        avatarURL: resolvedAvatar,
+                        size: 36
+                    )
 
-            Text(resolvedName)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
+                    Text(resolvedName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(video.channelId.isEmpty)
 
             Spacer()
 
@@ -1017,19 +1055,36 @@ struct VideoPlayerView: View {
                     if let video {
                         let resolvedName = store.resolvedChannelName(channelId: video.channelId, current: video.channelName)
                         let resolvedAvatar = store.resolvedChannelAvatar(channelId: video.channelId, current: video.channelAvatarURL)
-                        HStack(spacing: 10) {
-                            ChannelAvatarView(
-                                channelId: video.channelId,
-                                channelName: resolvedName,
+                        Button {
+                            guard !video.channelId.isEmpty else { return }
+                            GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                            channelSheetInfo = ChannelInfo(
+                                id: video.channelId,
+                                name: resolvedName,
+                                handle: "",
                                 avatarURL: resolvedAvatar,
-                                size: 32
+                                bannerURL: "",
+                                subscriberCountText: "",
+                                descriptionText: ""
                             )
-                            Text(resolvedName)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer()
+                        } label: {
+                            HStack(spacing: 10) {
+                                ChannelAvatarView(
+                                    channelId: video.channelId,
+                                    channelName: resolvedName,
+                                    avatarURL: resolvedAvatar,
+                                    size: 32
+                                )
+                                Text(resolvedName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .disabled(video.channelId.isEmpty)
 
                         // 3-column YouTube stats row (Likes | Views | Age)
                         HStack(spacing: 0) {
