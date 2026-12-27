@@ -223,6 +223,7 @@ struct ShortsView: View {
     @State private var isLoadingMore: Bool = false
     @State private var errorMessage: String?
     @State private var pageIndex: Int = 0
+    @GestureState private var dragOffset: CGFloat = 0
 
     private let extraQueries = [
         "trending shorts",
@@ -278,34 +279,7 @@ struct ShortsView: View {
                     .foregroundStyle(.white)
                     .frame(width: pageSize.width, height: pageSize.height)
                 } else {
-                    ScrollView(.vertical) {
-                        LazyVStack(spacing: 0) {
-                            ForEach(Array(shorts.enumerated()), id: \.element.id) { idx, item in
-                                ShortCardView(
-                                    short: item,
-                                    isActive: activeShortID == item.id,
-                                    shortsPlayer: shortsPlayer,
-                                    viewportSize: pageSize,
-                                    topInset: topInset,
-                                    bottomInset: bottomInset,
-                                    onDismissShort: { dismissAndAdvance(from: item.id) }
-                                )
-                                .frame(width: pageSize.width, height: pageSize.height)
-                                .clipped()
-                                .id(item.id)
-                                .onAppear {
-                                    if idx >= max(0, shorts.count - 3) {
-                                        Task { await loadMoreShorts() }
-                                    }
-                                }
-                            }
-                        }
-                        .scrollTargetLayout()
-                    }
-                    .scrollTargetBehavior(.paging)
-                    .scrollPosition(id: $activeShortID)
-                    .scrollIndicators(.hidden)
-                    .frame(width: pageSize.width, height: pageSize.height)
+                    pager(pageSize: pageSize, topInset: topInset, bottomInset: bottomInset)
                 }
 
                 // Clean pinned top header aligned below Dynamic Island / status bar
@@ -391,6 +365,9 @@ struct ShortsView: View {
                 player.player.pause()
                 player.isPlaying = false
                 shortsPlayer.activate(short: match)
+                if let idx = shorts.firstIndex(where: { $0.id == newID }), idx >= shorts.count - 3 {
+                    Task { await loadMoreShorts() }
+                }
             }
             .onChange(of: store.profileRevision) { _, _ in
                 Task { await refreshShorts() }
@@ -412,6 +389,50 @@ struct ShortsView: View {
                     if value.startLocation.x < 36 && value.translation.width > 75 && abs(value.translation.width) > abs(value.translation.height) * 1.3 {
                         shortsPlayer.pause()
                         player.returnFromShortsTick += 1
+                    }
+                }
+        )
+    }
+
+    /// Draws only the previous, current and next Short at explicit offsets, so the
+    /// active card is always on screen (no lazy stack or scroll position to get out of sync).
+    private func pager(pageSize: CGSize, topInset: CGFloat, bottomInset: CGFloat) -> some View {
+        let current = shorts.firstIndex(where: { $0.id == activeShortID }) ?? 0
+        let lower = max(0, current - 1)
+        let upper = min(shorts.count, current + 2)
+        let visible = lower < upper ? Array(shorts[lower..<upper]) : []
+
+        return ZStack {
+            ForEach(visible) { item in
+                let idx = shorts.firstIndex(where: { $0.id == item.id }) ?? current
+                ShortCardView(
+                    short: item,
+                    isActive: idx == current,
+                    shortsPlayer: shortsPlayer,
+                    viewportSize: pageSize,
+                    topInset: topInset,
+                    bottomInset: bottomInset,
+                    onDismissShort: { dismissAndAdvance(from: item.id) }
+                )
+                .offset(y: CGFloat(idx - current) * pageSize.height + dragOffset)
+            }
+        }
+        .frame(width: pageSize.width, height: pageSize.height)
+        .clipped()
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 16)
+                .updating($dragOffset) { value, state, _ in
+                    state = value.translation.height
+                }
+                .onEnded { value in
+                    let distance = value.predictedEndTranslation.height
+                    var target = current
+                    if distance < -pageSize.height * 0.25 { target += 1 }
+                    if distance > pageSize.height * 0.25 { target -= 1 }
+                    guard target != current, shorts.indices.contains(target) else { return }
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        activeShortID = shorts[target].id
                     }
                 }
         )

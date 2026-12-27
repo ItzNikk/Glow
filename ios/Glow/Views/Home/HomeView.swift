@@ -457,41 +457,44 @@ struct HomeView: View {
                         Button {
                             player.openShort(short, inQueue: shorts)
                         } label: {
-                            Color.clear
-                                .aspectRatio(9.0 / 14.0, contentMode: .fit)
-                                .overlay(
-                                    ZStack(alignment: .bottomLeading) {
-                                        AsyncThumbView(url: short.highResThumbnailURL, cornerRadius: 0, maxPixelSize: 480)
-                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                            .clipped()
+                            GeometryReader { cardGeo in
+                                ZStack(alignment: .bottomLeading) {
+                                    AsyncThumbView(url: short.highResThumbnailURL, cornerRadius: 0, maxPixelSize: 480)
+                                        .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                                        .clipped()
 
-                                        LinearGradient(
-                                            colors: [.clear, .clear, Color.black.opacity(0.78)],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        )
+                                    LinearGradient(
+                                        colors: [.clear, .clear, Color.black.opacity(0.80)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
 
+                                    VStack(alignment: .leading) {
                                         Text("New")
                                             .font(.caption2.weight(.bold))
                                             .foregroundStyle(.white)
                                             .padding(.horizontal, 7)
                                             .padding(.vertical, 3)
                                             .background(Color.black.opacity(0.55), in: Capsule())
-                                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                                            .padding(8)
+
+                                        Spacer()
 
                                         Text(short.title)
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(.white)
                                             .lineLimit(2)
-                                            .minimumScaleFactor(0.92)
+                                            .truncationMode(.tail)
+                                            .minimumScaleFactor(0.9)
                                             .multilineTextAlignment(.leading)
-                                            .padding(.horizontal, 9)
-                                            .padding(.bottom, 9)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
                                     }
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .padding(9)
+                                    .frame(width: cardGeo.size.width, height: cardGeo.size.height, alignment: .bottomLeading)
+                                }
+                                .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                                .clipped()
+                            }
+                            .aspectRatio(9.0 / 14.0, contentMode: .fit)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
