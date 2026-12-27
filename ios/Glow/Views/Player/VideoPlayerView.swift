@@ -1015,40 +1015,52 @@ struct VideoPlayerView: View {
 
     private var inlineDescriptionPanel: some View {
         VStack(spacing: 0) {
-            Capsule()
-                .fill(Color.secondary.opacity(0.45))
-                .frame(width: 38, height: 4)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
+            VStack(spacing: 0) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.45))
+                    .frame(width: 38, height: 4)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
 
-            HStack(alignment: .top, spacing: 10) {
-                if let video {
-                    Text(video.title)
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    Text("Description")
-                        .font(.headline.weight(.bold))
-                    Spacer()
-                }
+                HStack(alignment: .top, spacing: 10) {
+                    if let video {
+                        Text(video.title)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Text("Description")
+                            .font(.headline.weight(.bold))
+                        Spacer()
+                    }
 
-                Button {
-                    inlinePanel = .none
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 32, height: 32)
+                    Button {
+                        inlinePanel = .none
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close description")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close description")
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 10)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 4)
-            .padding(.bottom, 10)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 12)
+                    .onEnded { value in
+                        if value.translation.height > 40 || value.predictedEndTranslation.height > 90 {
+                            GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                            inlinePanel = .none
+                        }
+                    }
+            )
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -1172,35 +1184,47 @@ struct VideoPlayerView: View {
             : player.comments
 
         return VStack(spacing: 0) {
-            Capsule()
-                .fill(Color.secondary.opacity(0.45))
-                .frame(width: 38, height: 4)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
+            VStack(spacing: 0) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.45))
+                    .frame(width: 38, height: 4)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
 
-            HStack(spacing: 8) {
-                Text("Comments")
-                    .font(.headline.weight(.bold))
-                if !player.comments.isEmpty {
-                    Text("\(player.comments.count)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text("Comments")
+                        .font(.headline.weight(.bold))
+                    if !player.comments.isEmpty {
+                        Text("\(player.comments.count)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        inlinePanel = .none
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close comments")
                 }
-                Spacer()
-                Button {
-                    inlinePanel = .none
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 32, height: 32)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close comments")
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 8)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 4)
-            .padding(.bottom, 8)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 12)
+                    .onEnded { value in
+                        if value.translation.height > 40 || value.predictedEndTranslation.height > 90 {
+                            GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                            inlinePanel = .none
+                        }
+                    }
+            )
 
             // YouTube Top / Newest solid filter pills
             HStack(spacing: 8) {

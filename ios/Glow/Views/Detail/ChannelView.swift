@@ -166,6 +166,7 @@ struct ChannelView: View {
             .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         }
         .toolbar(.hidden, for: .navigationBar)
+        .enableInteractivePopGesture()
         .task {
             if data == nil {
                 await load()

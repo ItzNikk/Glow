@@ -72,6 +72,38 @@ extension View {
             self
         }
     }
+
+    /// Re-enables Apple's native interactive/predictive swipe-back gesture on NavigationStack
+    /// screens even when `.toolbar(.hidden, for: .navigationBar)` is used.
+    func enableInteractivePopGesture() -> some View {
+        self.background(InteractivePopGestureEnabler())
+    }
+}
+
+private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> PopGestureHostViewController {
+        PopGestureHostViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: PopGestureHostViewController, context: Context) {
+        uiViewController.enableGestures()
+    }
+
+    final class PopGestureHostViewController: UIViewController {
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            enableGestures()
+        }
+
+        func enableGestures() {
+            guard let nav = navigationController else { return }
+            nav.interactivePopGestureRecognizer?.isEnabled = true
+            nav.interactivePopGestureRecognizer?.delegate = nil
+            if #available(iOS 26.0, *) {
+                nav.interactiveContentPopGestureRecognizer?.isEnabled = true
+            }
+        }
+    }
 }
 
 enum GlowHaptics {

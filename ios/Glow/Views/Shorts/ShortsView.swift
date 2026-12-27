@@ -312,6 +312,32 @@ final class ShortsFeedController: ObservableObject {
                 )
                 guard self.loadToken == token else { return }
 
+                // Hydrate missing Short metadata (channel name, channel ID, title, views) from /player response!
+                if let idx = self.shorts.firstIndex(where: { $0.id == short.id }) {
+                    var updated = self.shorts[idx]
+                    var changed = false
+                    if !res.channelName.isEmpty && updated.channelName != res.channelName {
+                        updated.channelName = res.channelName
+                        changed = true
+                    }
+                    if !res.channelId.isEmpty && updated.channelId != res.channelId {
+                        updated.channelId = res.channelId
+                        changed = true
+                    }
+                    if (updated.title.isEmpty || updated.title == "Short") && !res.title.isEmpty {
+                        updated.title = res.title
+                        changed = true
+                    }
+                    if updated.viewCountText.isEmpty && res.viewCount > 0 {
+                        updated.viewCount = res.viewCount
+                        updated.viewCountText = "\(GlowFormat.compactCount(res.viewCount)) views"
+                        changed = true
+                    }
+                    if changed {
+                        self.shorts[idx] = updated
+                    }
+                }
+
                 let videoOnlyOptions = res.videoOptions.filter { !$0.isAudioOnly }
                 self.candidateQueue = videoOnlyOptions
                 self.candidateIndex = 0

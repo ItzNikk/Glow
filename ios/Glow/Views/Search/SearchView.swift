@@ -81,6 +81,7 @@ struct SearchView: View {
             .glowProgressiveEdgeBlur(.bottom, enabled: store.settings.progressiveBlurEnabled)
         }
         .toolbar(.hidden, for: .navigationBar)
+        .enableInteractivePopGesture()
         .onAppear {
             if !didAutoFocus {
                 didAutoFocus = true
@@ -119,21 +120,18 @@ struct SearchView: View {
                         dismiss()
                     } label: {
                         Image(systemName: "chevron.backward")
-                            .font(.system(size: 18, weight: .semibold))
+                            .font(.system(size: 19, weight: .semibold))
                             .foregroundStyle(.primary)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 34, height: 36)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Back")
 
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-
-                        TextField("Search YouTube & Music", text: $query)
+                    HStack(spacing: 6) {
+                        TextField("Search Glow", text: $query)
                             .focused($isFieldFocused)
+                            .font(.subheadline)
                             .submitLabel(.search)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled(true)
@@ -145,41 +143,28 @@ struct SearchView: View {
                             Button {
                                 clearSearch()
                             } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.subheadline)
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.bold))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 28, height: 28)
+                                    .frame(width: 26, height: 26)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Clear search")
-
-                            Button {
-                                runSearch(query)
-                            } label: {
-                                Image(systemName: "arrow.right.circle.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(.tint)
-                                    .frame(width: 28, height: 28)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Submit search")
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .frame(height: 40)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
                     .background(Color(.secondarySystemBackground), in: Capsule())
                 }
                 .padding(.horizontal, 10)
 
-                filterBar
+                if !submittedQuery.isEmpty {
+                    filterBar
+                }
             }
             .padding(.vertical, 8)
-            .background(.bar)
-            .overlay(alignment: .bottom) {
-                Divider()
-            }
+            .background(Color(.systemBackground))
         }
     }
 
@@ -662,7 +647,7 @@ struct SearchView: View {
 
         let requested = trimmed
         suggestionTask = Task {
-            try? await Task.sleep(nanoseconds: 220_000_000)
+            try? await Task.sleep(nanoseconds: 260_000_000)
             guard !Task.isCancelled,
                   query.trimmingCharacters(in: .whitespacesAndNewlines) == requested,
                   submittedQuery.isEmpty else { return }
@@ -670,7 +655,9 @@ struct SearchView: View {
             guard !Task.isCancelled,
                   query.trimmingCharacters(in: .whitespacesAndNewlines) == requested,
                   submittedQuery.isEmpty else { return }
-            suggestions = fetched
+            if suggestions != fetched {
+                suggestions = fetched
+            }
         }
     }
 
