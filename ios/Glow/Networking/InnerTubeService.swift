@@ -609,10 +609,10 @@ actor InnerTubeService {
         let _ = await ensureVisitorData()
         var lastError: Error?
 
-        // For Shorts, prioritize iOS / iPadOS / Android clients that serve standard H.264 (avc1)
-        // instead of VisionOS spatial/AV1 HLS streams that can play audio-only on iPhone.
+        // For Shorts, try Apple-native HLS clients first (same family that renders video reliably
+        // in AVPlayer on iPhone), then Android clients for H.264 muxed MP4 fallbacks.
         let ladder: [YouTubeClientConfig] = isShort
-            ? [.androidMobile, .androidVR165, .iOS, .iPadOS, .visionOS]
+            ? [.iOS, .iPadOS, .visionOS, .androidVR165, .androidMobile]
             : YouTubeClientConfig.streamLadder
 
         var mergedVideoOptions: [StreamOption] = []
@@ -667,10 +667,11 @@ actor InnerTubeService {
                 var audioOptions: [StreamOption] = []
 
                 // 1) HLS adaptive (native AVPlayer gold standard — up to 1080p+, subtitles, seamless switching)
+                let clientTag = "\(client.clientName)_\(client.clientVersion)"
                 if let hlsURL, !hlsURL.isEmpty {
                     videoOptions.append(
                         StreamOption(
-                            id: "hls_auto_\(client.clientName)",
+                            id: "hls_auto_\(clientTag)",
                             url: hlsURL,
                             label: "Auto (HLS Adaptive)",
                             height: 1080,
@@ -696,7 +697,7 @@ actor InnerTubeService {
                     let qLabel = (f["qualityLabel"] as? String) ?? "\(height)p"
                     videoOptions.append(
                         StreamOption(
-                            id: "mp4_\(f["itag"] ?? height)_\(client.clientName)",
+                            id: "mp4_\(f["itag"] ?? height)_\(clientTag)",
                             url: url,
                             label: "\(qLabel) (MP4)",
                             height: height,
@@ -788,8 +789,10 @@ actor InnerTubeService {
                         mergedAudioOptions.append(opt)
                     }
 
+                    let hlsCount = mergedVideoOptions.filter { $0.isHLS }.count
                     let mp4Count = mergedVideoOptions.filter { !$0.isHLS }.count
-                    if mp4Count >= 1 && mergedVideoOptions.count >= 2 {
+                    // Keep querying until we have at least one HLS AND one H.264 MP4 fallback (or exhaust the ladder).
+                    if hlsCount >= 1 && mp4Count >= 1 {
                         break
                     }
                 }
@@ -799,9 +802,20 @@ actor InnerTubeService {
         }
 
         if isShort, let meta = bestResolutionMeta, (!mergedVideoOptions.isEmpty || !mergedAudioOptions.isEmpty) {
+            // Order Shorts candidates: Apple-native HLS first (iOS/iPadOS/VisionOS), then H.264 muxed MP4 fallbacks.
             mergedVideoOptions.sort { a, b in
-                // Shorts: H.264 muxed MP4 first (reliable hardware video), then HLS fallback.
-                if a.isHLS != b.isHLS { return !a.isHLS }
+                if a.isHLS != b.isHLS { return a.isHLS }
+                if a.isHLS && b.isHLS {
+                    let rank: (String) -> Int = { name in
+                        switch name {
+                        case "IOS": return 0
+                        case "VISIONOS": return 1
+                        default: return 2
+                        }
+                    }
+                    let ra = rank(a.clientName), rb = rank(b.clientName)
+                    if ra != rb { return ra < rb }
+                }
                 if a.height != b.height { return a.height > b.height }
                 return a.bitrate > b.bitrate
             }

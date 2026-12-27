@@ -14,6 +14,7 @@ struct RootTabView: View {
     @EnvironmentObject private var notifier: SubscriptionNotificationManager
     @Environment(\.scenePhase) private var scenePhase
 
+    @StateObject private var shortsController = ShortsFeedController()
     @State private var selectedTab: GlowTab = .home
     @State private var previousTab: GlowTab = .home
     @State private var lastHomeTapAt: Date = .distantPast
@@ -52,10 +53,13 @@ struct RootTabView: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
                 player.saveProgressNow()
+                shortsController.pause()
                 if store.settings.faceIDLockEnabled { isUnlocked = false }
                 notifier.scheduleBackgroundRefresh()
             } else if newPhase == .active && store.settings.faceIDLockEnabled && !isUnlocked {
                 authenticate()
+            } else if newPhase != .active {
+                shortsController.pause()
             }
         }
         .onChange(of: player.shouldOpenShortsTab) { _, shouldOpen in
@@ -67,9 +71,23 @@ struct RootTabView: View {
                     selectedTab = .shorts
                 }
                 player.shouldOpenShortsTab = false
+                shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+            }
+        }
+        .onChange(of: player.pendingShortID) { _, newID in
+            if newID != nil && selectedTab == .shorts {
+                shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+            }
+        }
+        .onChange(of: selectedTab) { _, newTab in
+            if newTab == .shorts {
+                shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+            } else {
+                shortsController.pause()
             }
         }
         .onChange(of: player.returnFromShortsTick) { _, _ in
+            shortsController.pause()
             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                 selectedTab = previousTab == .shorts ? .home : previousTab
             }
@@ -97,8 +115,12 @@ struct RootTabView: View {
                 if newTab != selectedTab {
                     if newTab == .shorts {
                         previousTab = selectedTab
+                        selectedTab = newTab
+                        shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+                    } else {
+                        shortsController.pause()
+                        selectedTab = newTab
                     }
-                    selectedTab = newTab
                 }
             }
         )
@@ -133,7 +155,7 @@ struct RootTabView: View {
                 }
             }
             Tab("Shorts", systemImage: "play.square.stack.fill", value: GlowTab.shorts) {
-                ShortsView(isTabSelected: selectedTab == .shorts)
+                ShortsView(controller: shortsController, isTabSelected: selectedTab == .shorts)
             }
             Tab("Music", systemImage: "music.note", value: GlowTab.music) {
                 NavigationStack {
