@@ -9,6 +9,10 @@ actor InnerTubeService {
     private var visitorData: String?
     private var localeGL: String = Locale.current.region?.identifier ?? "US"
     private var localeHL: String = Locale.current.language.languageCode?.identifier ?? "en"
+    private var shortStreamCache: [String: (resolution: StreamResolution, fetchedAt: Date)] = [:]
+    private var inFlightShortResolves: [String: Task<StreamResolution, Error>] = [:]
+    private let shortCacheTTL: TimeInterval = 20 * 60
+    private let maxShortCacheEntries = 60
 
     private init() {
         let fastConfig = URLSessionConfiguration.default
@@ -674,9 +678,331 @@ actor InnerTubeService {
         return InnerTubeParsers.parseComments(from: json)
     }
 
+    // MARK: - Fast Parallel Short Stream Cache & Prefetch
+
+    func cachedShortStream(videoId: String) -> StreamResolution? {
+        guard let entry = shortStreamCache[videoId],
+              Date().timeIntervalSince(entry.fetchedAt) < shortCacheTTL else {
+            return nil
+        }
+        return entry.resolution
+    }
+
+    func prefetchShortStreams(_ videoIds: [String]) async {
+        let targets = videoIds.prefix(3).filter { id in
+            id.count == 11 && cachedShortStream(videoId: id) == nil && inFlightShortResolves[id] == nil
+        }
+        guard !targets.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for id in targets {
+                group.addTask {
+                    _ = try? await self.resolveStreams(videoId: id, preferHLS: true, isShort: true)
+                }
+            }
+        }
+    }
+
+    private func storeShortStreamCache(_ res: StreamResolution, for videoId: String) {
+        shortStreamCache[videoId] = (res, Date())
+        if shortStreamCache.count > maxShortCacheEntries {
+            let overflow = shortStreamCache.count - (maxShortCacheEntries * 3 / 4)
+            let oldest = shortStreamCache.sorted { $0.value.fetchedAt < $1.value.fetchedAt }.prefix(overflow)
+            for item in oldest {
+                shortStreamCache.removeValue(forKey: item.key)
+            }
+        }
+    }
+
     // MARK: - Stream Resolution (AVPlayer-friendly client ladder)
 
     func resolveStreams(videoId: String, preferHLS: Bool = true, isShort: Bool = false) async throws -> StreamResolution {
+        if isShort {
+            if let cached = cachedShortStream(videoId: videoId) {
+                return cached
+            }
+            if let existing = inFlightShortResolves[videoId] {
+                return try await existing.value
+            }
+            let task = Task<StreamResolution, Error> {
+                try await self.resolveShortStreamsFast(videoId: videoId)
+            }
+            inFlightShortResolves[videoId] = task
+            do {
+                let resolved = try await task.value
+                inFlightShortResolves[videoId] = nil
+                storeShortStreamCache(resolved, for: videoId)
+                return resolved
+            } catch {
+                inFlightShortResolves[videoId] = nil
+                throw error
+            }
+        }
+
+        return try await resolveStreamsSequential(videoId: videoId, preferHLS: preferHLS, isShort: false)
+    }
+
+    /// Races the top clients in parallel (1 round-trip instead of 5 sequential POSTs) so
+    /// Shorts from Home/Search/Channel start playing as fast as YouTube responds.
+    private func resolveShortStreamsFast(videoId: String) async throws -> StreamResolution {
+        let _ = await ensureVisitorData()
+        let gl = localeGL
+        let hl = localeHL
+        let vd = visitorData
+
+        let waves: [[YouTubeClientConfig]] = [
+            [.iOS, .visionOS, .androidMobile],
+            [.iPadOS, .androidVR165]
+        ]
+
+        var mergedVideoOptions: [StreamOption] = []
+        var mergedAudioOptions: [StreamOption] = []
+        var bestMeta: (
+            title: String, author: String, channelId: String,
+            lengthSec: Int, viewCount: Int64, isLive: Bool,
+            desc: String, thumb: String, hlsURL: String?,
+            clientName: String, userAgent: String
+        )?
+        var lastError: Error?
+
+        for wave in waves {
+            await withTaskGroup(of: (StreamResolution?, Error?).self) { group in
+                for client in wave {
+                    group.addTask {
+                        do {
+                            let body: [String: Any] = [
+                                "context": client.contextDictionary(gl: gl, hl: hl, visitorData: vd),
+                                "videoId": videoId,
+                                "contentCheckOk": true,
+                                "racyCheckOk": true
+                            ]
+                            let json = try await self.postJSON(
+                                urlString: "\(YouTubeClientConfig.apiYouTube)player",
+                                client: client,
+                                origin: YouTubeClientConfig.originYouTube,
+                                body: body,
+                                useStreamSession: false
+                            )
+                            let res = await self.extractStreamResolution(from: json, videoId: videoId, client: client, preferHLS: true)
+                            if let res, !res.videoOptions.isEmpty {
+                                return (res, nil)
+                            }
+                            let playErr = await self.extractPlayabilityError(from: json, client: client)
+                            return (nil, playErr)
+                        } catch {
+                            return (nil, error)
+                        }
+                    }
+                }
+
+                for await (res, err) in group {
+                    if let res {
+                        if bestMeta == nil {
+                            bestMeta = (
+                                res.title, res.channelName, res.channelId,
+                                res.durationSeconds, res.viewCount, res.isLive,
+                                res.descriptionText, res.thumbnailURL, res.hlsURL,
+                                res.usedClient, res.clientUserAgent
+                            )
+                        }
+                        let existingV = Set(mergedVideoOptions.map(\.id))
+                        for opt in res.videoOptions where !existingV.contains(opt.id) {
+                            mergedVideoOptions.append(opt)
+                        }
+                        let existingA = Set(mergedAudioOptions.map(\.id))
+                        for opt in res.audioOptions where !existingA.contains(opt.id) {
+                            mergedAudioOptions.append(opt)
+                        }
+                    } else if let err {
+                        lastError = err
+                    }
+                }
+            }
+
+            if !mergedVideoOptions.isEmpty {
+                break
+            }
+        }
+
+        guard let meta = bestMeta, !mergedVideoOptions.isEmpty else {
+            throw lastError ?? NSError(
+                domain: "InnerTube",
+                code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "No playable AVPlayer stream returned by YouTube clients."]
+            )
+        }
+
+        mergedVideoOptions.sort { a, b in
+            if a.isHLS != b.isHLS { return a.isHLS }
+            if a.isHLS && b.isHLS {
+                let rank: (String) -> Int = { name in
+                    switch name {
+                    case "IOS": return 0
+                    case "VISIONOS": return 1
+                    default: return 2
+                    }
+                }
+                let ra = rank(a.clientName), rb = rank(b.clientName)
+                if ra != rb { return ra < rb }
+            }
+            if a.height != b.height { return a.height > b.height }
+            return a.bitrate > b.bitrate
+        }
+        mergedAudioOptions.sort { $0.bitrate > $1.bitrate }
+
+        return StreamResolution(
+            videoId: videoId,
+            title: meta.title,
+            channelName: meta.author,
+            channelId: meta.channelId,
+            durationSeconds: meta.lengthSec,
+            viewCount: meta.viewCount,
+            isLive: meta.isLive,
+            descriptionText: meta.desc,
+            thumbnailURL: meta.thumb,
+            hlsURL: meta.hlsURL,
+            videoOptions: mergedVideoOptions,
+            audioOptions: mergedAudioOptions,
+            chapters: [],
+            usedClient: meta.clientName,
+            clientUserAgent: meta.userAgent
+        )
+    }
+
+    private func extractPlayabilityError(from json: [String: Any], client: YouTubeClientConfig) -> Error? {
+        if let status = InnerTubeParsers.firstString(in: json, path: ["playabilityStatus", "status"]),
+           status != "OK" {
+            let reason = InnerTubeParsers.firstString(in: json, path: ["playabilityStatus", "reason"]) ?? status
+            return NSError(domain: "InnerTube", code: 403, userInfo: [NSLocalizedDescriptionKey: "\(client.clientName): \(reason)"])
+        }
+        return nil
+    }
+
+    private func extractStreamResolution(
+        from json: [String: Any],
+        videoId: String,
+        client: YouTubeClientConfig,
+        preferHLS: Bool
+    ) -> StreamResolution? {
+        guard let streamingData = json["streamingData"] as? [String: Any] else { return nil }
+
+        let details = json["videoDetails"] as? [String: Any]
+        let title = (details?["title"] as? String) ?? "Video"
+        let author = (details?["author"] as? String) ?? ""
+        let channelId = (details?["channelId"] as? String) ?? ""
+        let lengthSec = Int((details?["lengthSeconds"] as? String) ?? "0") ?? 0
+        let viewCount = Int64((details?["viewCount"] as? String) ?? "0") ?? 0
+        let isLive = (details?["isLiveContent"] as? Bool) ?? false
+        let desc = (details?["shortDescription"] as? String) ?? ""
+        let thumb = InnerTubeParsers.bestThumbnail(from: details?["thumbnail"], fallbackVideoId: videoId)
+
+        let hlsURL = streamingData["hlsManifestUrl"] as? String
+        let muxedFormats = (streamingData["formats"] as? [[String: Any]]) ?? []
+        let adaptiveFormats = (streamingData["adaptiveFormats"] as? [[String: Any]]) ?? []
+
+        var videoOptions: [StreamOption] = []
+        var audioOptions: [StreamOption] = []
+
+        let clientTag = "\(client.clientName)_\(client.clientVersion)"
+        if let hlsURL, !hlsURL.isEmpty {
+            videoOptions.append(
+                StreamOption(
+                    id: "hls_auto_\(clientTag)",
+                    url: hlsURL,
+                    label: "Auto (HLS Adaptive)",
+                    height: 1080,
+                    bitrate: 0,
+                    mimeType: "application/vnd.apple.mpegurl",
+                    isAudioOnly: false,
+                    isHLS: true,
+                    userAgent: client.userAgent,
+                    clientName: client.clientName
+                )
+            )
+        }
+
+        for f in muxedFormats {
+            guard let url = f["url"] as? String, !url.isEmpty else { continue }
+            let mime = ((f["mimeType"] as? String) ?? "").lowercased()
+            guard mime.contains("mp4") else { continue }
+            if mime.contains("av01") || mime.contains("vp09") || mime.contains("vp9") { continue }
+            let height = (f["height"] as? Int) ?? 0
+            let bitrate = (f["bitrate"] as? Int) ?? 0
+            let qLabel = (f["qualityLabel"] as? String) ?? "\(height)p"
+            videoOptions.append(
+                StreamOption(
+                    id: "mp4_\(f["itag"] ?? height)_\(clientTag)",
+                    url: url,
+                    label: "\(qLabel) (MP4)",
+                    height: height,
+                    bitrate: bitrate,
+                    mimeType: mime,
+                    isAudioOnly: false,
+                    isHLS: false,
+                    userAgent: client.userAgent,
+                    clientName: client.clientName
+                )
+            )
+        }
+
+        for f in adaptiveFormats {
+            guard let url = f["url"] as? String, !url.isEmpty else { continue }
+            let mime = (f["mimeType"] as? String) ?? ""
+            if mime.contains("audio/mp4") || mime.contains("audio/m4a") {
+                let bitrate = (f["bitrate"] as? Int) ?? 0
+                let kbps = max(32, bitrate / 1000)
+                let trackObj = f["audioTrack"] as? [String: Any]
+                let trackId = trackObj?["id"] as? String
+                let trackName = trackObj?["displayName"] as? String
+                let isDefaultTrack = (trackObj?["audioIsDefault"] as? Bool) ?? false
+                let labelSuffix = trackName.map { " • \($0)" } ?? ""
+                audioOptions.append(
+                    StreamOption(
+                        id: "m4a_\(f["itag"] ?? kbps)_\(trackId ?? "default")_\(client.clientName)",
+                        url: url,
+                        label: "\(kbps) kbps (M4A)\(labelSuffix)",
+                        height: 0,
+                        bitrate: bitrate,
+                        mimeType: mime,
+                        isAudioOnly: true,
+                        isHLS: false,
+                        userAgent: client.userAgent,
+                        clientName: client.clientName,
+                        audioTrackId: trackId,
+                        audioTrackName: trackName,
+                        isDefaultAudioTrack: isDefaultTrack
+                    )
+                )
+            }
+        }
+
+        audioOptions.sort { $0.bitrate > $1.bitrate }
+        videoOptions.sort { a, b in
+            if preferHLS && a.isHLS != b.isHLS { return a.isHLS }
+            if a.height != b.height { return a.height > b.height }
+            return a.bitrate > b.bitrate
+        }
+
+        guard !videoOptions.isEmpty || !audioOptions.isEmpty else { return nil }
+        return StreamResolution(
+            videoId: videoId,
+            title: title,
+            channelName: author,
+            channelId: channelId,
+            durationSeconds: lengthSec,
+            viewCount: viewCount,
+            isLive: isLive,
+            descriptionText: desc,
+            thumbnailURL: thumb,
+            hlsURL: hlsURL,
+            videoOptions: videoOptions,
+            audioOptions: audioOptions,
+            chapters: [],
+            usedClient: client.clientName,
+            clientUserAgent: client.userAgent
+        )
+    }
+
+    private func resolveStreamsSequential(videoId: String, preferHLS: Bool, isShort: Bool) async throws -> StreamResolution {
         let _ = await ensureVisitorData()
         var lastError: Error?
 

@@ -45,47 +45,47 @@ struct SearchView: View {
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                if !suggestions.isEmpty && submittedQuery.isEmpty && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    suggestionsList
-                } else if isLoading {
-                    ProgressView("Searching…")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 48)
-                } else if let errorMessage {
-                    ContentUnavailableView {
-                        Label("Search Failed", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(errorMessage)
-                    } actions: {
-                        Button("Retry") {
-                            runSearch(submittedQuery.isEmpty ? query : submittedQuery)
-                        }
-                        .glowGlassProminentButtonStyle()
-                    }
-                    .padding(.top, 24)
-                } else if submittedQuery.isEmpty {
-                    recentSearchesSection
-                } else {
-                    resultsList
-                }
-            }
-            .padding(.top, 8)
-            .padding(.bottom, 110)
-            .animation(.easeOut(duration: 0.18), value: filter)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .glowProgressiveEdgeBlur(.top, enabled: store.settings.progressiveBlurEnabled)
-        .safeAreaInset(edge: .top, spacing: 0) {
+        VStack(spacing: 0) {
             searchHeader
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    if !suggestions.isEmpty && submittedQuery.isEmpty && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        suggestionsList
+                    } else if isLoading {
+                        ProgressView("Searching…")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 48)
+                    } else if let errorMessage {
+                        ContentUnavailableView {
+                            Label("Search Failed", systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text(errorMessage)
+                        } actions: {
+                            Button("Retry") {
+                                runSearch(submittedQuery.isEmpty ? query : submittedQuery)
+                            }
+                            .glowGlassProminentButtonStyle()
+                        }
+                        .padding(.top, 24)
+                    } else if submittedQuery.isEmpty {
+                        recentSearchesSection
+                    } else {
+                        resultsList
+                    }
+                }
+                .padding(.top, 8)
+                .padding(.bottom, 110)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .glowProgressiveEdgeBlur(.bottom, enabled: store.settings.progressiveBlurEnabled)
         }
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             if !didAutoFocus {
                 didAutoFocus = true
                 autoFocusTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    try? await Task.sleep(nanoseconds: 250_000_000)
                     guard !Task.isCancelled else { return }
                     isFieldFocused = true
                 }
@@ -153,6 +153,18 @@ struct SearchView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Clear search")
+
+                            Button {
+                                runSearch(query)
+                            } label: {
+                                Image(systemName: "arrow.right.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.tint)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Submit search")
                         }
                     }
                     .padding(.horizontal, 12)
@@ -182,7 +194,11 @@ struct SearchView: View {
                             .font(.subheadline.weight(.medium))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
-                            .foregroundStyle(filter == item ? Color.white : Color.primary)
+                            .foregroundStyle(
+                                filter == item
+                                    ? (store.settings.accentChoice == .monochrome ? Color(.systemBackground) : Color.white)
+                                    : Color.primary
+                            )
                             .background(
                                 filter == item
                                     ? AnyShapeStyle(.tint)
@@ -299,7 +315,7 @@ struct SearchView: View {
     // MARK: - Results
 
     private var resultsList: some View {
-        LazyVStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
             if isResultsEmptyForFilter {
                 ContentUnavailableView.search(text: submittedQuery)
                     .padding(.top, 24)
@@ -803,43 +819,48 @@ private struct SearchShortTile: View {
     @EnvironmentObject private var player: GlowPlayerManager
 
     var body: some View {
-        Button {
-            player.openShort(short, inQueue: queue.isEmpty ? [short] : queue)
-        } label: {
-            Color.clear
-                .overlay(
-                    ZStack(alignment: .bottomLeading) {
-                        AsyncThumbView(url: short.highResThumbnailURL, cornerRadius: 0, maxPixelSize: 480)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .clipped()
-
-                        LinearGradient(
-                            colors: [.clear, .clear, Color.black.opacity(0.80)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(short.title)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-
-                            if !short.viewCountText.isEmpty {
-                                Text(short.viewCountText)
-                                    .font(.caption2)
-                                    .foregroundStyle(.white.opacity(0.82))
-                                    .lineLimit(1)
-                            }
-                        }
-                        .padding(9)
-                        .frame(maxWidth: .infinity, alignment: .bottomLeading)
-                    }
+        GeometryReader { cardGeo in
+            Button {
+                player.openShort(
+                    short,
+                    inQueue: queue.isEmpty ? [short] : queue,
+                    sourceFrame: cardGeo.frame(in: .global)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } label: {
+                ZStack(alignment: .bottomLeading) {
+                    AsyncThumbView(url: short.highResThumbnailURL, cornerRadius: 0, maxPixelSize: 480)
+                        .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                        .clipped()
+
+                    LinearGradient(
+                        colors: [.clear, .clear, Color.black.opacity(0.80)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(short.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        if !short.viewCountText.isEmpty {
+                            Text(short.viewCountText)
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.82))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .bottomLeading)
+                }
+                .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                .clipped()
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityLabel("\(short.title), Short")
     }
 }

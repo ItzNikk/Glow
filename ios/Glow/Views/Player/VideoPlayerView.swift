@@ -190,7 +190,7 @@ struct VideoPlayerView: View {
                 player: player.player,
                 togglePiPTrigger: $togglePiP,
                 videoGravity: fillMode ? .resizeAspectFill : .resizeAspect,
-                autoPiPEnabled: store.settings.autoPiPEnabled,
+                autoPiPEnabled: store.settings.autoPiPEnabled && player.isPlaying,
                 onRestoreFromPiP: {
                     player.isVideoSheetPresented = true
                 }

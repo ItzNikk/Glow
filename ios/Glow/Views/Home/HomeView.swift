@@ -458,10 +458,14 @@ struct HomeView: View {
                     }
                 } else {
                     ForEach(shorts.prefix(isRegularWidth ? 8 : 4)) { short in
-                        Button {
-                            player.openShort(short, inQueue: shorts)
-                        } label: {
-                            GeometryReader { cardGeo in
+                        GeometryReader { cardGeo in
+                            Button {
+                                player.openShort(
+                                    short,
+                                    inQueue: shorts,
+                                    sourceFrame: cardGeo.frame(in: .global)
+                                )
+                            } label: {
                                 ZStack(alignment: .bottomLeading) {
                                     AsyncThumbView(url: short.highResThumbnailURL, cornerRadius: 0, maxPixelSize: 480)
                                         .frame(width: cardGeo.size.width, height: cardGeo.size.height)
@@ -497,10 +501,10 @@ struct HomeView: View {
                                 .frame(width: cardGeo.size.width, height: cardGeo.size.height)
                                 .clipped()
                             }
-                            .aspectRatio(9.0 / 14.0, contentMode: .fit)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                        .aspectRatio(9.0 / 14.0, contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 }
             }
@@ -809,6 +813,12 @@ struct HomeView: View {
                 shorts.append(contentsOf: fresh)
                 player.cachedHomeShorts = shorts
                 persistCache(for: category)
+                if store.settings.showShortsShelfOnHome {
+                    let topIDs = Array(shorts.prefix(3).map(\.id))
+                    Task.detached(priority: .utility) {
+                        await InnerTubeService.shared.prefetchShortStreams(topIDs)
+                    }
+                }
             }
 
         case .subscriptionShelfBatch(let batch):
@@ -898,6 +908,12 @@ struct HomeView: View {
                 shorts = next
                 player.cachedHomeShorts = next
                 persistCache(for: category)
+                if store.settings.showShortsShelfOnHome {
+                    let topIDs = Array(next.prefix(3).map(\.id))
+                    Task.detached(priority: .utility) {
+                        await InnerTubeService.shared.prefetchShortStreams(topIDs)
+                    }
+                }
             }
         }
     }

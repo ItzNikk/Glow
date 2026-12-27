@@ -254,7 +254,7 @@ struct FloatingMiniPlayer: View {
                     player: player.player,
                     togglePiPTrigger: .constant(false),
                     videoGravity: .resizeAspectFill,
-                    autoPiPEnabled: store.settings.autoPiPEnabled,
+                    autoPiPEnabled: store.settings.autoPiPEnabled && player.isPlaying,
                     onRestoreFromPiP: {
                         player.isVideoSheetPresented = true
                     }

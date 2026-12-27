@@ -22,13 +22,28 @@ struct RootTabView: View {
     @State private var isUnlocked: Bool = true
     @State private var authError: String?
 
+    // YouTube-style hero card-to-fullscreen Shorts overlay state
+    @State private var showShortOverlay: Bool = false
+    @State private var shortOverlayExpanded: Bool = false
+    @State private var shortOverlaySourceFrame: CGRect? = nil
+    @State private var shortOverlayDragOffset: CGSize = .zero
+
     var body: some View {
         ZStack {
             tabContent
+                .scaleEffect(showShortOverlay && shortOverlayExpanded ? 0.94 : 1.0)
                 .opacity(store.settings.faceIDLockEnabled && !isUnlocked ? 0 : 1)
+                .animation(.spring(response: 0.34, dampingFraction: 0.88), value: shortOverlayExpanded)
+
+            if showShortOverlay {
+                shortsHeroOverlay
+                    .ignoresSafeArea()
+                    .zIndex(10)
+            }
 
             if store.settings.faceIDLockEnabled && !isUnlocked {
                 lockOverlay
+                    .zIndex(20)
             }
         }
         .fullScreenCover(isPresented: $player.isVideoSheetPresented) {
@@ -69,43 +84,52 @@ struct RootTabView: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
                 player.saveProgressNow()
-                shortsController.pause()
+                // Only pause Shorts on background if Auto-PiP is disabled (otherwise iOS kills PiP!).
+                if !store.settings.autoPiPEnabled && !shortsController.isPiPActive {
+                    shortsController.pause()
+                }
                 if store.settings.faceIDLockEnabled { isUnlocked = false }
                 notifier.scheduleBackgroundRefresh()
             } else if newPhase == .active && store.settings.faceIDLockEnabled && !isUnlocked {
                 authenticate()
-            } else if newPhase != .active {
-                shortsController.pause()
             }
         }
         .onChange(of: player.shouldOpenShortsTab) { _, shouldOpen in
             if shouldOpen {
-                if selectedTab != .shorts {
-                    previousTab = selectedTab
-                }
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                    selectedTab = .shorts
-                }
+                let frame = player.pendingShortSourceFrame
+                player.pendingShortSourceFrame = nil
                 player.shouldOpenShortsTab = false
-                shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+                openShortsHeroOverlay(sourceFrame: frame)
             }
         }
         .onChange(of: player.pendingShortID) { _, newID in
-            if newID != nil && selectedTab == .shorts {
+            if newID != nil && (showShortOverlay || selectedTab == .shorts) {
                 shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
             }
         }
+        .onChange(of: player.isVideoSheetPresented) { _, presented in
+            if presented && showShortOverlay {
+                dismissShortsHeroOverlay(pausePlayback: true)
+            }
+        }
         .onChange(of: selectedTab) { _, newTab in
+            guard !showShortOverlay else { return }
             if newTab == .shorts {
                 shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
-            } else {
+            } else if !shortsController.isPiPActive {
                 shortsController.pause()
             }
         }
         .onChange(of: player.returnFromShortsTick) { _, _ in
-            shortsController.pause()
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                selectedTab = previousTab == .shorts ? .home : previousTab
+            if showShortOverlay {
+                dismissShortsHeroOverlay(pausePlayback: !shortsController.isPiPActive)
+            } else {
+                if !shortsController.isPiPActive {
+                    shortsController.pause()
+                }
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    selectedTab = previousTab == .shorts ? .home : previousTab
+                }
             }
         }
     }
@@ -151,6 +175,7 @@ struct RootTabView: View {
 
             if player.currentVideo != nil &&
                 selectedTab != .shorts &&
+                !showShortOverlay &&
                 !player.isVideoSheetPresented &&
                 !player.isMusicSheetPresented {
                 FloatingMiniPlayer()
@@ -178,7 +203,7 @@ struct RootTabView: View {
                 }
             }
             Tab("Shorts", systemImage: "play.square.stack.fill", value: GlowTab.shorts) {
-                ShortsView(controller: shortsController, isTabSelected: selectedTab == .shorts)
+                ShortsView(controller: shortsController, isTabSelected: !showShortOverlay && selectedTab == .shorts)
             }
             Tab("Music", systemImage: "music.note", value: GlowTab.music) {
                 NavigationStack {
@@ -195,6 +220,104 @@ struct RootTabView: View {
                             RouteDestinationView(route: route)
                         }
                 }
+            }
+        }
+    }
+
+    // MARK: - YouTube-Style Card-to-Fullscreen Shorts Hero Overlay
+
+    private var shortsHeroOverlay: some View {
+        GeometryReader { geo in
+            let fullW = max(1, geo.size.width)
+            let fullH = max(1, geo.size.height)
+            let source = shortOverlaySourceFrame ?? CGRect(
+                x: fullW * 0.20,
+                y: fullH * 0.22,
+                width: fullW * 0.60,
+                height: fullH * 0.56
+            )
+            let dragMag = min(1.0, hypot(shortOverlayDragOffset.width, max(0, shortOverlayDragOffset.height)) / (fullW * 0.85))
+            let scaleX = shortOverlayExpanded ? max(0.38, 1.0 - dragMag * 0.42) : max(0.15, source.width / fullW)
+            let scaleY = shortOverlayExpanded ? max(0.38, 1.0 - dragMag * 0.42) : max(0.15, source.height / fullH)
+            let targetCenter = shortOverlayExpanded
+                ? CGPoint(x: fullW / 2 + shortOverlayDragOffset.width, y: fullH / 2 + max(-20, shortOverlayDragOffset.height))
+                : CGPoint(x: source.midX, y: source.midY)
+            let cornerR: CGFloat = shortOverlayExpanded ? (dragMag * 28.0) : 16.0
+            let backdropAlpha: Double = shortOverlayExpanded ? max(0.0, 0.72 * (1.0 - Double(dragMag) * 0.9)) : 0.0
+
+            ZStack {
+                Color.black
+                    .opacity(backdropAlpha)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+
+                ShortsView(
+                    controller: shortsController,
+                    isTabSelected: showShortOverlay,
+                    isOverlayMode: true,
+                    onDismissOverlay: {
+                        dismissShortsHeroOverlay(pausePlayback: !shortsController.isPiPActive)
+                    }
+                )
+                .frame(width: fullW, height: fullH)
+                .clipShape(RoundedRectangle(cornerRadius: cornerR, style: .continuous))
+                .scaleEffect(x: scaleX, y: scaleY)
+                .position(targetCenter)
+                .opacity(shortOverlayExpanded ? 1.0 : 0.92)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 14)
+                        .onChanged { value in
+                            let fromLeftEdge = value.startLocation.x < 52 && value.translation.width > 0
+                            let isHorizontalRight = fromLeftEdge && abs(value.translation.width) > abs(value.translation.height) * 0.9
+                            if isHorizontalRight || shortOverlayDragOffset != .zero {
+                                shortOverlayDragOffset = CGSize(
+                                    width: max(0, value.translation.width),
+                                    height: value.translation.height * 0.35
+                                )
+                            }
+                        }
+                        .onEnded { value in
+                            guard shortOverlayDragOffset != .zero else { return }
+                            if value.translation.width > fullW * 0.24 || value.predictedEndTranslation.width > fullW * 0.42 {
+                                dismissShortsHeroOverlay(pausePlayback: !shortsController.isPiPActive)
+                            } else {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    shortOverlayDragOffset = .zero
+                                }
+                            }
+                        }
+                )
+            }
+        }
+    }
+
+    private func openShortsHeroOverlay(sourceFrame: CGRect?) {
+        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+        shortOverlaySourceFrame = sourceFrame
+        shortOverlayDragOffset = .zero
+        shortOverlayExpanded = false
+        shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+        showShortOverlay = true
+        DispatchQueue.main.async {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                shortOverlayExpanded = true
+            }
+        }
+    }
+
+    private func dismissShortsHeroOverlay(pausePlayback: Bool) {
+        if pausePlayback {
+            shortsController.pause()
+        }
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+            shortOverlayExpanded = false
+            shortOverlayDragOffset = .zero
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 290_000_000)
+            if !shortOverlayExpanded {
+                showShortOverlay = false
+                shortOverlaySourceFrame = nil
             }
         }
     }

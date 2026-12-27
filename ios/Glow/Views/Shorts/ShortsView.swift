@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import AVKit
 import UIKit
 import Combine
 
@@ -24,6 +25,7 @@ final class ShortsFeedController: ObservableObject {
     @Published var isVideoLoading = false
     @Published var isVideoReady = false
     @Published var isMuted = false
+    @Published var isPiPActive = false
     @Published var activeID: String?
     @Published var activeStreamKey: String = ""
     @Published var streamDebugInfo: String?
@@ -300,7 +302,7 @@ final class ShortsFeedController: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
-                // Apple-native HLS first (iOS/iPadOS/VisionOS), then muxed H.264 MP4 fallbacks.
+                // Fast parallel cache-backed Shorts resolution (Apple HLS first, H.264 MP4 fallback).
                 let res = try await InnerTubeService.shared.resolveStreams(
                     videoId: short.id,
                     preferHLS: true,
@@ -319,12 +321,23 @@ final class ShortsFeedController: ObservableObject {
                     return
                 }
                 self.tryCandidate(at: 0, token: token)
+                self.prefetchUpcomingShorts(after: short.id)
             } catch {
                 guard self.loadToken == token else { return }
                 self.isVideoLoading = false
                 self.playbackErrorMessage = "Couldn't load this Short."
                 self.activeStreamKey = "err"
             }
+        }
+    }
+
+    private func prefetchUpcomingShorts(after shortID: String) {
+        guard let idx = shorts.firstIndex(where: { $0.id == shortID }) else { return }
+        let upcoming = shorts.dropFirst(idx + 1).prefix(2).map(\.id)
+        guard !upcoming.isEmpty else { return }
+        let ids = Array(upcoming)
+        Task.detached(priority: .utility) {
+            await InnerTubeService.shared.prefetchShortStreams(ids)
         }
     }
 
@@ -356,6 +369,7 @@ final class ShortsFeedController: ObservableObject {
         let options: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": option.userAgent]]
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 2.0
 
         sizeObservation = item.observe(\.presentationSize, options: [.new, .initial]) { [weak self] observed, _ in
             Task { @MainActor in
@@ -398,7 +412,7 @@ final class ShortsFeedController: ObservableObject {
                         self.markVideoReady()
                     }
                     self.player.isMuted = self.isMuted
-                    self.player.play()
+                    self.player.playImmediately(atRate: 1.0)
                     self.isPlaying = true
 
                     // Safety net: if no frame renders within 3.2s, try the next client/format automatically.
@@ -481,6 +495,8 @@ final class ShortsFeedController: ObservableObject {
 struct ShortsView: View {
     @ObservedObject var controller: ShortsFeedController
     var isTabSelected: Bool = true
+    var isOverlayMode: Bool = false
+    var onDismissOverlay: (() -> Void)? = nil
 
     @EnvironmentObject private var store: LocalStore
     @EnvironmentObject private var player: GlowPlayerManager
@@ -558,8 +574,12 @@ struct ShortsView: View {
                         // Pinned top header aligned safely below status bar / Dynamic Island
                         HStack(spacing: 10) {
                             Button {
-                                controller.pause()
-                                player.returnFromShortsTick += 1
+                                if isOverlayMode {
+                                    onDismissOverlay?()
+                                } else {
+                                    controller.pause()
+                                    player.returnFromShortsTick += 1
+                                }
                             } label: {
                                 Image(systemName: "chevron.left")
                                     .font(.subheadline.weight(.bold))
@@ -649,7 +669,7 @@ struct ShortsView: View {
             .onChange(of: isTabSelected, initial: true) { _, selected in
                 if selected {
                     controller.activateTab(player: player, store: store, neuro: neuro)
-                } else {
+                } else if !controller.isPiPActive {
                     controller.pause()
                 }
             }
@@ -659,16 +679,21 @@ struct ShortsView: View {
                 }
             }
             .onChange(of: scenePhase) { _, newPhase in
-                if newPhase != .active {
+                // Keep playback alive on .inactive / .background when Auto-PiP is enabled so iOS
+                // can launch the vertical 9:16 Picture-in-Picture window smoothly on app exit!
+                if newPhase == .background && !store.settings.autoPiPEnabled && !controller.isPiPActive {
                     controller.pause()
                 }
             }
             .onDisappear {
-                controller.pause()
+                if !isOverlayMode && !controller.isPiPActive {
+                    controller.pause()
+                }
             }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 16)
                     .onEnded { value in
+                        guard !isOverlayMode else { return }
                         if value.startLocation.x < 36 && value.translation.width > 75 && abs(value.translation.width) > abs(value.translation.height) * 1.3 {
                             controller.pause()
                             player.returnFromShortsTick += 1
@@ -690,12 +715,20 @@ struct ShortsView: View {
                 let idx = controller.shorts.firstIndex(where: { $0.id == item.id }) ?? current
                 ShortCardView(
                     short: item,
-                    isActive: idx == current,
+                    isActive: idx == current && isTabSelected,
                     controller: controller,
                     viewportSize: pageSize,
                     topInset: topInset,
                     bottomInset: bottomInset,
-                    onDismissShort: { controller.dismissAndAdvance(from: item.id) }
+                    isOverlayMode: isOverlayMode,
+                    onDismissShort: { controller.dismissAndAdvance(from: item.id) },
+                    onRestoreFromPiP: {
+                        if isOverlayMode {
+                            // Overlay already on screen.
+                        } else {
+                            player.openShort(item, inQueue: controller.shorts)
+                        }
+                    }
                 )
                 .offset(y: CGFloat(idx - current) * pageSize.height + dragOffset)
             }
@@ -731,7 +764,9 @@ private struct ShortCardView: View {
     let viewportSize: CGSize
     let topInset: CGFloat
     let bottomInset: CGFloat
+    let isOverlayMode: Bool
     let onDismissShort: () -> Void
+    let onRestoreFromPiP: () -> Void
 
     @EnvironmentObject private var store: LocalStore
     @EnvironmentObject private var player: GlowPlayerManager
@@ -740,6 +775,7 @@ private struct ShortCardView: View {
 
     @State private var showLikeBurst = false
     @State private var showChannelSheet = false
+    @State private var togglePiP = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -748,10 +784,16 @@ private struct ShortCardView: View {
             if isActive {
                 ShortsAVPlayerLayerView(
                     player: controller.player,
+                    autoPiPEnabled: store.settings.autoPiPEnabled && controller.isPlaying,
+                    togglePiPTrigger: $togglePiP,
                     onReadyForDisplay: {
                         guard controller.player.currentItem != nil else { return }
                         controller.markVideoReady()
-                    }
+                    },
+                    onPiPStateChange: { active in
+                        controller.isPiPActive = active
+                    },
+                    onRestoreFromPiP: onRestoreFromPiP
                 )
                 .frame(width: viewportSize.width, height: viewportSize.height)
                 .background(Color.black)
@@ -870,28 +912,57 @@ private struct ShortCardView: View {
             HStack(alignment: .bottom, spacing: interSpacing) {
                 VStack(alignment: .leading, spacing: 6) {
                     if !short.channelName.isEmpty {
-                        Button {
-                            if !short.channelId.isEmpty {
-                                showChannelSheet = true
+                        HStack(spacing: 8) {
+                            Button {
+                                if !short.channelId.isEmpty {
+                                    showChannelSheet = true
+                                }
+                            } label: {
+                                HStack(spacing: 7) {
+                                    ChannelAvatarView(
+                                        channelId: short.channelId,
+                                        channelName: short.channelName,
+                                        avatarURL: short.channelAvatarURL,
+                                        size: 28
+                                    )
+                                    Text(store.resolvedChannelName(channelId: short.channelId, current: short.channelName))
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .minimumScaleFactor(0.85)
+                                }
                             }
-                        } label: {
-                            HStack(spacing: 7) {
-                                ChannelAvatarView(
-                                    channelId: short.channelId,
-                                    channelName: short.channelName,
-                                    avatarURL: short.channelAvatarURL,
-                                    size: 28
-                                )
-                                Text(store.resolvedChannelName(channelId: short.channelId, current: short.channelName))
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .minimumScaleFactor(0.88)
+                            .buttonStyle(.plain)
+
+                            if !short.channelId.isEmpty && !store.isIncognito {
+                                let subscribed = store.isSubscribed(short.channelId)
+                                Button {
+                                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                                    store.toggleSubscription(
+                                        ChannelInfo(
+                                            id: short.channelId,
+                                            name: store.resolvedChannelName(channelId: short.channelId, current: short.channelName),
+                                            handle: "",
+                                            avatarURL: short.channelAvatarURL,
+                                            bannerURL: "",
+                                            subscriberCountText: "",
+                                            descriptionText: ""
+                                        )
+                                    )
+                                } label: {
+                                    Text(subscribed ? "Subscribed" : "Subscribe")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(subscribed ? Color.white : Color.black)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 5)
+                                        .background(subscribed ? Color.white.opacity(0.22) : Color.white, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .fixedSize()
                             }
-                            .frame(maxWidth: textColumnWidth, alignment: .leading)
                         }
-                        .buttonStyle(.plain)
+                        .frame(maxWidth: textColumnWidth, alignment: .leading)
                     }
                     Text(short.title)
                         .font(.subheadline.weight(.semibold))
@@ -964,6 +1035,14 @@ private struct ShortCardView: View {
                             player.playVideo(short, forceVideoPlayer: true)
                         } label: {
                             Label("Open in Full Player", systemImage: "play.rectangle.fill")
+                        }
+
+                        if AVPictureInPictureController.isPictureInPictureSupported() {
+                            Button {
+                                togglePiP = true
+                            } label: {
+                                Label("Picture in Picture", systemImage: "pip.enter")
+                            }
                         }
 
                         Button {
@@ -1055,7 +1134,7 @@ private struct ShortCardView: View {
                 }
             }
             .padding(.horizontal, horizontalPad)
-            .padding(.bottom, max(bottomInset, 20) + 74)
+            .padding(.bottom, max(bottomInset, 20) + (isOverlayMode ? 24 : 74))
             .frame(width: viewportSize.width, alignment: .bottom)
         }
         .frame(width: viewportSize.width, height: viewportSize.height)
@@ -1101,14 +1180,25 @@ private struct ShortCardView: View {
     }
 }
 
-/// Hardware-composited AVPlayerLayer host (same proven mechanism as `VideoSurfaceView` in the
-/// working full video player). Always mounted at opacity=1 behind the fading thumbnail overlay.
+/// Hardware-composited AVPlayerLayer host with native vertical Picture-in-Picture support
+/// (same proven architecture as `VideoSurfaceView` in the working full video player).
+/// Always mounted at opacity=1 behind the fading thumbnail overlay.
 private struct ShortsAVPlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
+    let autoPiPEnabled: Bool
+    @Binding var togglePiPTrigger: Bool
     let onReadyForDisplay: () -> Void
+    let onPiPStateChange: (Bool) -> Void
+    let onRestoreFromPiP: () -> Void
 
     func makeUIView(context: Context) -> PlayerLayerUIView {
-        let view = PlayerLayerUIView(player: player, onReadyForDisplay: onReadyForDisplay)
+        let view = PlayerLayerUIView(
+            player: player,
+            autoPiPEnabled: autoPiPEnabled,
+            onReadyForDisplay: onReadyForDisplay,
+            onPiPStateChange: onPiPStateChange,
+            onRestoreFromPiP: onRestoreFromPiP
+        )
         return view
     }
 
@@ -1117,7 +1207,16 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
             uiView.playerLayer.player = player
         }
         uiView.playerLayer.videoGravity = .resizeAspectFill
+        uiView.setAutoPiPEnabled(autoPiPEnabled)
         uiView.onReadyForDisplay = onReadyForDisplay
+        uiView.onPiPStateChange = onPiPStateChange
+        uiView.onRestoreFromPiP = onRestoreFromPiP
+        if togglePiPTrigger {
+            DispatchQueue.main.async {
+                uiView.togglePiP()
+                togglePiPTrigger = false
+            }
+        }
         if uiView.playerLayer.isReadyForDisplay {
             DispatchQueue.main.async {
                 uiView.onReadyForDisplay()
@@ -1127,23 +1226,45 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: PlayerLayerUIView, coordinator: ()) {
         uiView.invalidate()
-        uiView.playerLayer.player = nil
+        if !uiView.isPiPActive {
+            uiView.playerLayer.player = nil
+        }
     }
 
-    final class PlayerLayerUIView: UIView {
+    final class PlayerLayerUIView: UIView, AVPictureInPictureControllerDelegate {
         let playerLayer: AVPlayerLayer
         var onReadyForDisplay: () -> Void
+        var onPiPStateChange: (Bool) -> Void
+        var onRestoreFromPiP: () -> Void
+        private var pipController: AVPictureInPictureController?
         private var readyObservation: NSKeyValueObservation?
+        private(set) var isPiPActive: Bool = false
 
-        init(player: AVPlayer, onReadyForDisplay: @escaping () -> Void) {
+        init(
+            player: AVPlayer,
+            autoPiPEnabled: Bool,
+            onReadyForDisplay: @escaping () -> Void,
+            onPiPStateChange: @escaping (Bool) -> Void,
+            onRestoreFromPiP: @escaping () -> Void
+        ) {
             self.playerLayer = AVPlayerLayer(player: player)
             self.onReadyForDisplay = onReadyForDisplay
+            self.onPiPStateChange = onPiPStateChange
+            self.onRestoreFromPiP = onRestoreFromPiP
             super.init(frame: .zero)
             backgroundColor = .black
             clipsToBounds = true
             isUserInteractionEnabled = false
             playerLayer.videoGravity = .resizeAspectFill
             layer.addSublayer(playerLayer)
+
+            if AVPictureInPictureController.isPictureInPictureSupported() {
+                let pip = AVPictureInPictureController(playerLayer: playerLayer)
+                pip?.delegate = self
+                pip?.requiresLinearPlayback = false
+                pip?.canStartPictureInPictureAutomaticallyFromInline = autoPiPEnabled
+                self.pipController = pip
+            }
 
             readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new, .initial]) { [weak self] layer, _ in
                 if layer.isReadyForDisplay {
@@ -1166,9 +1287,51 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
             CATransaction.commit()
         }
 
+        func setAutoPiPEnabled(_ enabled: Bool) {
+            guard let pip = pipController else { return }
+            if pip.canStartPictureInPictureAutomaticallyFromInline != enabled {
+                pip.canStartPictureInPictureAutomaticallyFromInline = enabled
+            }
+        }
+
+        func togglePiP() {
+            guard let pip = pipController else { return }
+            if pip.isPictureInPictureActive {
+                pip.stopPictureInPicture()
+            } else if pip.isPictureInPicturePossible {
+                pip.startPictureInPicture()
+            }
+        }
+
         func invalidate() {
             readyObservation?.invalidate()
             readyObservation = nil
+        }
+
+        // MARK: - AVPictureInPictureControllerDelegate
+
+        func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            isPiPActive = true
+            DispatchQueue.main.async { [weak self] in
+                self?.onPiPStateChange(true)
+            }
+        }
+
+        func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            isPiPActive = false
+            DispatchQueue.main.async { [weak self] in
+                self?.onPiPStateChange(false)
+            }
+        }
+
+        func pictureInPictureController(
+            _ pictureInPictureController: AVPictureInPictureController,
+            restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        ) {
+            DispatchQueue.main.async { [weak self] in
+                self?.onRestoreFromPiP()
+                completionHandler(true)
+            }
         }
     }
 }

@@ -74,6 +74,7 @@ final class GlowPlayerManager: ObservableObject {
     @Published var resumePromptSeconds: Double? = nil
     @Published var pendingShortID: String?
     @Published var pendingShortQueue: [VideoItem] = []
+    @Published var pendingShortSourceFrame: CGRect? = nil
     @Published var shouldOpenShortsTab: Bool = false
     @Published var cachedHomeShorts: [VideoItem] = []
 
@@ -180,8 +181,8 @@ final class GlowPlayerManager: ObservableObject {
         }
     }
 
-    /// Opens a Short directly inside the vertical full-screen Shorts tab player (never the 16:9 video player).
-    func openShort(_ short: VideoItem, inQueue list: [VideoItem] = []) {
+    /// Opens a Short directly inside the vertical full-screen Shorts player (never the 16:9 video player).
+    func openShort(_ short: VideoItem, inQueue list: [VideoItem] = [], sourceFrame: CGRect? = nil) {
         var copy = short
         copy.isShort = true
         var ordered = list.filter { $0.id != copy.id }.map { item -> VideoItem in
@@ -197,6 +198,7 @@ final class GlowPlayerManager: ObservableObject {
         isMusicSheetPresented = false
         pendingShortQueue = ordered
         pendingShortID = copy.id
+        pendingShortSourceFrame = sourceFrame
         shouldOpenShortsTab = true
     }
 
