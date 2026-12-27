@@ -13,6 +13,7 @@ private final class ShortsPlaybackController: ObservableObject {
     @Published var isMuted = false
     @Published var activeID: String?
     @Published var activeStreamKey: String = ""
+    @Published var streamDebugInfo: String?
     @Published var errorMessage: String?
 
     private var endObserver: NSObjectProtocol?
@@ -62,16 +63,17 @@ private final class ShortsPlaybackController: ObservableObject {
 
         Task {
             do {
-                let res = try await InnerTubeService.shared.resolveStreams(videoId: short.id, preferHLS: true)
+                let res = try await InnerTubeService.shared.resolveStreams(videoId: short.id, preferHLS: false, isShort: true)
                 guard self.loadToken == token else { return }
 
-                // Build ordered video candidates: prefer HLS first (matches VideoPlayerView which renders reliably),
-                // then all progressive muxed MP4 options as fallbacks. Never include audio-only streams here.
-                let hlsOpts = res.videoOptions.filter { $0.isHLS && !$0.isAudioOnly }
+                // Ordered cross-client H.264 candidates: muxed MP4 first (hardware-decoded on every iPhone),
+                // then HLS from iOS/iPadOS/VisionOS as fallbacks. Never include audio-only streams.
                 let mp4Opts = res.videoOptions.filter { !$0.isHLS && !$0.isAudioOnly }
-                let ordered = hlsOpts + mp4Opts
+                let hlsOpts = res.videoOptions.filter { $0.isHLS && !$0.isAudioOnly }
+                let ordered = mp4Opts + hlsOpts
                 self.candidateQueue = ordered
                 self.candidateIndex = 0
+                self.streamDebugInfo = nil
 
                 guard !ordered.isEmpty else {
                     self.errorMessage = "No video stream available"
@@ -118,8 +120,9 @@ private final class ShortsPlaybackController: ObservableObject {
         sizeObservation = item.observe(\.presentationSize, options: [.new, .initial]) { [weak self] observed, _ in
             Task { @MainActor in
                 guard let self, self.loadToken == token else { return }
-                if observed.presentationSize.width > 0 && observed.presentationSize.height > 0 {
+                if observed.presentationSize.width > 1 && observed.presentationSize.height > 1 {
                     self.isVideoReady = true
+                    self.streamDebugInfo = nil
                 }
             }
         }
@@ -138,20 +141,25 @@ private final class ShortsPlaybackController: ObservableObject {
 
                     self.isLoading = false
                     self.errorMessage = nil
-                    if observed.presentationSize.width > 0 && observed.presentationSize.height > 0 {
+                    if observed.presentationSize.width > 1 && observed.presentationSize.height > 1 {
                         self.isVideoReady = true
+                        self.streamDebugInfo = nil
                     }
                     self.player.isMuted = self.isMuted
                     self.player.play()
                     self.isPlaying = true
 
-                    // Safety net: if video still has no displayed frame after 2.4s, try the next candidate!
+                    // Safety net: if video still has zero displayed dimensions after 2.4s, try the next client/format!
                     self.videoCheckTask?.cancel()
                     self.videoCheckTask = Task { [weak self] in
                         try? await Task.sleep(nanoseconds: 2_400_000_000)
                         guard let self, !Task.isCancelled, self.loadToken == token else { return }
-                        if !self.isVideoReady && self.candidateIndex + 1 < self.candidateQueue.count {
-                            self.tryCandidate(at: self.candidateIndex + 1, token: token)
+                        if !self.isVideoReady {
+                            if self.candidateIndex + 1 < self.candidateQueue.count {
+                                self.tryCandidate(at: self.candidateIndex + 1, token: token)
+                            } else {
+                                self.streamDebugInfo = "No video frame (\(option.clientName) • \(option.isHLS ? "HLS" : "MP4"))"
+                            }
                         }
                     }
                 } else if observed.status == .failed {
@@ -568,12 +576,35 @@ private struct ShortCardView: View {
                 ShortsPlayerControllerView(
                     player: shortsPlayer.player,
                     onReadyForDisplay: {
-                        shortsPlayer.isVideoReady = true
+                        // Only reveal the player view when the video item actually reports video dimensions.
+                        if let size = shortsPlayer.player.currentItem?.presentationSize,
+                           size.width > 1 && size.height > 1 {
+                            shortsPlayer.isVideoReady = true
+                            shortsPlayer.streamDebugInfo = nil
+                        }
                     }
                 )
                 .id("\(short.id)-\(shortsPlayer.activeStreamKey)")
                 .frame(width: viewportSize.width, height: viewportSize.height)
+                .opacity(shortsPlayer.isVideoReady ? 1 : 0)
+                .animation(.easeOut(duration: 0.16), value: shortsPlayer.isVideoReady)
                 .allowsHitTesting(false)
+            }
+
+            if isActive, let diag = shortsPlayer.streamDebugInfo, !shortsPlayer.isVideoReady {
+                VStack(spacing: 8) {
+                    Text(diag)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Button("Open in Full Player") {
+                        shortsPlayer.pause()
+                        player.playVideo(short, forceVideoPlayer: true)
+                    }
+                    .glowGlassProminentButtonStyle()
+                }
+                .padding(14)
+                .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
             // Readability scrim for white text over video

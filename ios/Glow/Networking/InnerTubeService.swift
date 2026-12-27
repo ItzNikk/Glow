@@ -605,11 +605,26 @@ actor InnerTubeService {
 
     // MARK: - Stream Resolution (AVPlayer-friendly client ladder)
 
-    func resolveStreams(videoId: String, preferHLS: Bool = true) async throws -> StreamResolution {
+    func resolveStreams(videoId: String, preferHLS: Bool = true, isShort: Bool = false) async throws -> StreamResolution {
         let _ = await ensureVisitorData()
         var lastError: Error?
 
-        for client in YouTubeClientConfig.streamLadder {
+        // For Shorts, prioritize iOS / iPadOS / Android clients that serve standard H.264 (avc1)
+        // instead of VisionOS spatial/AV1 HLS streams that can play audio-only on iPhone.
+        let ladder: [YouTubeClientConfig] = isShort
+            ? [.androidMobile, .androidVR165, .iOS, .iPadOS, .visionOS]
+            : YouTubeClientConfig.streamLadder
+
+        var mergedVideoOptions: [StreamOption] = []
+        var mergedAudioOptions: [StreamOption] = []
+        var bestResolutionMeta: (
+            title: String, author: String, channelId: String,
+            lengthSec: Int, viewCount: Int64, isLive: Bool,
+            desc: String, thumb: String, hlsURL: String?,
+            clientName: String, userAgent: String
+        )?
+
+        for client in ladder {
             do {
                 let body: [String: Any] = [
                     "context": client.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
@@ -669,11 +684,13 @@ actor InnerTubeService {
                     )
                 }
 
-                // 2) Progressive muxed MP4 formats (play & download cleanly on AVPlayer without remuxing)
+                // 2) Progressive muxed H.264 MP4 formats (hardware-decoded on 100% of iPhones!)
                 for f in muxedFormats {
                     guard let url = f["url"] as? String, !url.isEmpty else { continue }
-                    let mime = (f["mimeType"] as? String) ?? ""
+                    let mime = ((f["mimeType"] as? String) ?? "").lowercased()
                     guard mime.contains("mp4") else { continue }
+                    // Skip AV1/VP9 codecs that AVPlayer can't decode inside progressive MP4 on older hardware.
+                    if mime.contains("av01") || mime.contains("vp09") || mime.contains("vp9") { continue }
                     let height = (f["height"] as? Int) ?? 0
                     let bitrate = (f["bitrate"] as? Int) ?? 0
                     let qLabel = (f["qualityLabel"] as? String) ?? "\(height)p"
@@ -734,27 +751,77 @@ actor InnerTubeService {
                 }
 
                 if !videoOptions.isEmpty || !audioOptions.isEmpty {
-                    return StreamResolution(
-                        videoId: videoId,
-                        title: title,
-                        channelName: author,
-                        channelId: channelId,
-                        durationSeconds: lengthSec,
-                        viewCount: viewCount,
-                        isLive: isLive,
-                        descriptionText: desc,
-                        thumbnailURL: thumb,
-                        hlsURL: hlsURL,
-                        videoOptions: videoOptions,
-                        audioOptions: audioOptions,
-                        chapters: [],
-                        usedClient: client.clientName,
-                        clientUserAgent: client.userAgent
-                    )
+                    if !isShort {
+                        return StreamResolution(
+                            videoId: videoId,
+                            title: title,
+                            channelName: author,
+                            channelId: channelId,
+                            durationSeconds: lengthSec,
+                            viewCount: viewCount,
+                            isLive: isLive,
+                            descriptionText: desc,
+                            thumbnailURL: thumb,
+                            hlsURL: hlsURL,
+                            videoOptions: videoOptions,
+                            audioOptions: audioOptions,
+                            chapters: [],
+                            usedClient: client.clientName,
+                            clientUserAgent: client.userAgent
+                        )
+                    }
+
+                    // For Shorts, gather cross-client options until we have at least one muxed H.264 MP4 AND
+                    // one fallback option so the player can recover if a client serves audio-only/blank video.
+                    if bestResolutionMeta == nil {
+                        bestResolutionMeta = (
+                            title, author, channelId, lengthSec, viewCount, isLive,
+                            desc, thumb, hlsURL, client.clientName, client.userAgent
+                        )
+                    }
+                    let existingIDs = Set(mergedVideoOptions.map(\.id))
+                    for opt in videoOptions where !existingIDs.contains(opt.id) {
+                        mergedVideoOptions.append(opt)
+                    }
+                    let existingAudioIDs = Set(mergedAudioOptions.map(\.id))
+                    for opt in audioOptions where !existingAudioIDs.contains(opt.id) {
+                        mergedAudioOptions.append(opt)
+                    }
+
+                    let mp4Count = mergedVideoOptions.filter { !$0.isHLS }.count
+                    if mp4Count >= 1 && mergedVideoOptions.count >= 2 {
+                        break
+                    }
                 }
             } catch {
                 lastError = error
             }
+        }
+
+        if isShort, let meta = bestResolutionMeta, (!mergedVideoOptions.isEmpty || !mergedAudioOptions.isEmpty) {
+            mergedVideoOptions.sort { a, b in
+                // Shorts: H.264 muxed MP4 first (reliable hardware video), then HLS fallback.
+                if a.isHLS != b.isHLS { return !a.isHLS }
+                if a.height != b.height { return a.height > b.height }
+                return a.bitrate > b.bitrate
+            }
+            return StreamResolution(
+                videoId: videoId,
+                title: meta.title,
+                channelName: meta.author,
+                channelId: meta.channelId,
+                durationSeconds: meta.lengthSec,
+                viewCount: meta.viewCount,
+                isLive: meta.isLive,
+                descriptionText: meta.desc,
+                thumbnailURL: meta.thumb,
+                hlsURL: meta.hlsURL,
+                videoOptions: mergedVideoOptions,
+                audioOptions: mergedAudioOptions,
+                chapters: [],
+                usedClient: meta.clientName,
+                clientUserAgent: meta.userAgent
+            )
         }
 
         throw lastError ?? NSError(
