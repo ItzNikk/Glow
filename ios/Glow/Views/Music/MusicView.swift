@@ -46,7 +46,7 @@ struct MusicView: View {
     private var musicPlaylists: [UserPlaylist] {
         guard !store.isIncognito else { return [] }
         return store.playlists.filter { pl in
-            pl.items.contains(where: \.isMusic) || pl.title.localizedCaseInsensitiveContains("music") || pl.title.localizedCaseInsensitiveContains("mix")
+            pl.items.contains(where: \.isMusic) || pl.name.localizedCaseInsensitiveContains("music") || pl.name.localizedCaseInsensitiveContains("mix")
         }
     }
 
@@ -409,7 +409,7 @@ struct MusicView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 12) {
                         ForEach(musicPlaylists) { pl in
-                            NavigationLink(value: AppRoute.playlist(pl.id, pl.title)) {
+                            NavigationLink(value: AppRoute.playlist(pl.id, pl.name)) {
                                 VStack(alignment: .leading, spacing: 6) {
                                     if let cover = pl.items.first?.highResThumbnailURL {
                                         AsyncThumbView(url: cover, cornerRadius: 12)
@@ -425,7 +425,7 @@ struct MusicView: View {
                                                 .foregroundStyle(.secondary)
                                         }
                                     }
-                                    Text(pl.title)
+                                    Text(pl.name)
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
