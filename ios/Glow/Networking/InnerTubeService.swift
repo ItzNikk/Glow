@@ -279,28 +279,22 @@ actor InnerTubeService {
 
     func fetchMusicHome() async throws -> [(title: String, items: [VideoItem])] {
         let _ = await ensureVisitorData()
-        let queries: [(String, String)] = [
-            ("Quick Picks", "top hits music 2026"),
-            ("Trending Songs", "trending songs official audio"),
-            ("Chill & Focus", "lofi chill beats study music"),
-            ("New Releases", "new album release 2026 music")
+        let client = YouTubeClientConfig.webRemix
+        let body: [String: Any] = [
+            "context": client.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
+            "browseId": "FEmusic_home"
         ]
-        var shelves: [(String, [VideoItem])] = []
-        await withTaskGroup(of: (Int, String, [VideoItem]).self) { group in
-            for (idx, pair) in queries.enumerated() {
-                group.addTask {
-                    let bundle = try? await self.search(query: pair.1, filter: .music)
-                    let items = bundle?.videos.prefix(15).map { $0 } ?? []
-                    return (idx, pair.0, items)
-                }
-            }
-            var raw: [(Int, String, [VideoItem])] = []
-            for await item in group where !item.2.isEmpty {
-                raw.append(item)
-            }
-            shelves = raw.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2) }
-        }
-        return shelves
+        let json = try await postJSON(
+            urlString: YouTubeClientConfig.apiYouTubeMusic + "browse",
+            client: client,
+            origin: YouTubeClientConfig.originYouTubeMusic,
+            body: body
+        )
+        let shelves = InnerTubeParsers.musicShelves(from: json)
+        if !shelves.isEmpty { return shelves }
+        try Task.checkCancellation()
+        let fallback = try await search(query: "trending songs", filter: .music)
+        return fallback.videos.isEmpty ? [] : [("Trending songs", fallback.videos)]
     }
 
     private static let shortsQueryPool: [String] = [
@@ -434,17 +428,20 @@ actor InnerTubeService {
     func fetchSearchPage(query: String, filter: SearchFilter = .all, continuation: String? = nil) async throws -> (bundle: SearchResultsBundle, continuation: String?) {
         let _ = await ensureVisitorData()
         if let continuation, !continuation.isEmpty {
+            let music = filter == .music && continuation.hasPrefix("music:")
+            let client = music ? YouTubeClientConfig.webRemix : YouTubeClientConfig.web
             let body: [String: Any] = [
-                "context": YouTubeClientConfig.web.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
-                "continuation": continuation
+                "context": client.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
+                "continuation": music ? String(continuation.dropFirst(6)) : continuation
             ]
             let json = try await postJSON(
-                urlString: "\(YouTubeClientConfig.apiYouTube)search",
-                client: .web,
-                origin: YouTubeClientConfig.originYouTube,
+                urlString: (music ? YouTubeClientConfig.apiYouTubeMusic : YouTubeClientConfig.apiYouTube) + "search",
+                client: client,
+                origin: music ? YouTubeClientConfig.originYouTubeMusic : YouTubeClientConfig.originYouTube,
                 body: body
             )
             var bundle = InnerTubeParsers.parseSearchBundle(from: json, isMusic: filter == .music)
+            if music { return (bundle, InnerTubeParsers.musicContinuation(from: json)) }
             if filter == .shorts {
                 bundle = SearchResultsBundle(
                     videos: [],
@@ -473,9 +470,10 @@ actor InnerTubeService {
             ) {
                 let parsed = InnerTubeParsers.parseSearchBundle(from: json, isMusic: true)
                 if !parsed.videos.isEmpty {
-                    return (parsed, InnerTubeParsers.parseFeedContinuationToken(from: json))
+                    return (parsed, InnerTubeParsers.musicContinuation(from: json))
                 }
             }
+            try Task.checkCancellation()
         }
 
         var body: [String: Any] = [

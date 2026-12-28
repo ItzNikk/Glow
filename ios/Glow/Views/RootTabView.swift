@@ -5,6 +5,7 @@ import LocalAuthentication
 enum GlowTab: Hashable {
     case home
     case shorts
+    case music
     case you
 }
 
@@ -60,6 +61,7 @@ struct RootTabView: View {
                 switch store.settings.defaultTab {
                 case .home: target = .home
                 case .shorts: target = .shorts
+                case .music: target = .music
                 case .you: target = .you
                 }
                 selectedTab = target
@@ -191,7 +193,6 @@ struct RootTabView: View {
         .animation(.spring(response: 0.24, dampingFraction: 0.92), value: selectedTab)
     }
 
-    /// Clean 3-tab YouTube-inspired persistent Liquid Glass navigation (Home, Shorts, You).
     private var baseTabView: some View {
         TabView(selection: tabSelectionBinding) {
             Tab("Home", systemImage: "house.fill", value: GlowTab.home) {
@@ -205,6 +206,15 @@ struct RootTabView: View {
             Tab("Shorts", systemImage: "play.square.stack.fill", value: GlowTab.shorts) {
                 ShortsView(controller: shortsController, isTabSelected: selectedTab == .shorts)
                     .toolbar(shortsController.isImmersiveFullscreen ? .hidden : .visible, for: .tabBar)
+            }
+            Tab("Music", systemImage: "music.note", value: GlowTab.music) {
+                NavigationStack {
+                    MusicView()
+                        .id(store.profileRevision)
+                        .navigationDestination(for: AppRoute.self) { route in
+                            RouteDestinationView(route: route)
+                        }
+                }
             }
             Tab(store.isIncognito ? "Incognito" : "You", systemImage: store.isIncognito ? "eyeglasses" : "person.crop.circle.fill", value: GlowTab.you) {
                 NavigationStack {

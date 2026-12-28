@@ -403,6 +403,38 @@ enum InnerTubeParsers {
 
     // MARK: - Music Parsers
 
+    static func musicContinuation(from json: [String: Any]) -> String? {
+        let next = collectObjects(in: json, matching: ["nextContinuationData"], limit: 1).first
+        guard let token = next?.1["continuation"] as? String ?? parseFeedContinuationToken(from: json),
+              !token.isEmpty else { return nil }
+        return "music:" + token
+    }
+
+    static func musicShelves(from json: [String: Any]) -> [(title: String, items: [VideoItem])] {
+        let keys: Set<String> = ["musicCarouselShelfRenderer", "musicShelfRenderer"]
+        var shelves: [(title: String, items: [VideoItem])] = []
+        for (_, shelf) in collectObjects(in: json["contents"] ?? json, matching: keys, limit: 24) {
+            guard let contents = shelf["contents"] as? [[String: Any]] else { continue }
+            let header = firstNode(in: shelf, path: ["header", "musicCarouselShelfBasicHeaderRenderer", "title"])
+            let title = text(from: header ?? shelf["title"])
+            var seen = Set<String>()
+            var tracks: [VideoItem] = []
+            for item in contents {
+                let track: VideoItem?
+                if let row = item["musicResponsiveListItemRenderer"] as? [String: Any] {
+                    track = parseMusicListItem(row)
+                } else if let card = item["musicTwoRowItemRenderer"] as? [String: Any] {
+                    track = parseMusicTwoRowItem(card)
+                } else {
+                    continue
+                }
+                if let track, seen.insert(track.id).inserted { tracks.append(track) }
+            }
+            if !tracks.isEmpty { shelves.append((title.isEmpty ? "Discover" : title, tracks)) }
+        }
+        return shelves
+    }
+
     static func parseMusicListItem(_ obj: [String: Any]) -> VideoItem? {
         let videoId = firstString(in: obj, path: ["playlistItemData", "videoId"])
             ?? firstString(in: obj, path: ["overlay", "musicItemThumbnailOverlayRenderer", "content", "musicPlayButtonRenderer", "playNavigationEndpoint", "watchEndpoint", "videoId"])

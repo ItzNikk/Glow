@@ -3,6 +3,11 @@ name: Android CI/CD
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'ios/**'
+      - 'codemagic.yaml'
+      - '.github/workflows/ios.yml'
+      - '.github/workflows/build.yml'
     tags:
       - 'v*'
   pull_request:

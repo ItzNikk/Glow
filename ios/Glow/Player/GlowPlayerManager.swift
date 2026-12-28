@@ -3,6 +3,7 @@ import AVFoundation
 import MediaPlayer
 import UIKit
 import Combine
+import SwiftUI
 
 struct AudioTrackChoice: Identifiable, Equatable {
     let id: String
@@ -22,7 +23,14 @@ struct CaptionTrackChoice: Identifiable, Equatable {
 final class GlowPlayerManager: ObservableObject {
     static let shared = GlowPlayerManager()
 
-    let player = AVPlayer()
+    @Published private(set) var player = AVPlayer()
+    private let crossfade = MusicCrossfade()
+    @Published var crossfadeSeconds = UserDefaults.standard.integer(forKey: "music.crossfadeSeconds") {
+        didSet {
+            crossfade.cancel()
+            UserDefaults.standard.set(crossfadeSeconds, forKey: "music.crossfadeSeconds")
+        }
+    }
 
     // MARK: - Published State
 
@@ -31,7 +39,7 @@ final class GlowPlayerManager: ObservableObject {
     @Published var selectedQuality: StreamOption?
     @Published var activeQualityCap: VideoQualityCap = .auto
     @Published var isAudioMode: Bool = false
-    @Published var isPlaying: Bool = false
+    @Published var isPlaying: Bool = false { didSet { if !isPlaying { crossfade.cancel() } } }
     @Published var isLoading: Bool = false
     @Published var errorMessage: String?
     @Published var isUsingWebFallback: Bool = false
@@ -43,13 +51,13 @@ final class GlowPlayerManager: ObservableObject {
     @Published var seekableStart: Double = 0
     @Published var seekableEnd: Double = 0
     @Published var isAtLiveEdge: Bool = true
-    @Published var playbackSpeed: Double = 1.0
+    @Published var playbackSpeed: Double = 1.0 { didSet { crossfade.cancel() } }
     @Published var isMutedBySponsorBlock: Bool = false
 
-    @Published var queue: [VideoItem] = []
-    @Published var queueIndex: Int = -1
-    @Published var shuffleEnabled: Bool = false
-    @Published var repeatMode: RepeatMode = .off
+    @Published var queue: [VideoItem] = [] { didSet { crossfade.cancel() } }
+    @Published var queueIndex: Int = -1 { didSet { crossfade.cancel() } }
+    @Published var shuffleEnabled: Bool = false { didSet { crossfade.cancel() } }
+    @Published var repeatMode: RepeatMode = .off { didSet { crossfade.cancel() } }
 
     @Published var relatedVideos: [VideoItem] = []
     @Published var chapters: [ChapterItem] = []
@@ -300,7 +308,8 @@ final class GlowPlayerManager: ObservableObject {
     }
 
     func removeFromQueue(at offsets: IndexSet) {
-        queue.remove(atOffsets: offsets)
+        let removable = offsets.filter { queue.indices.contains($0) && queue[$0].id != currentVideo?.id }
+        queue.remove(atOffsets: IndexSet(removable))
         if let cur = currentVideo, let idx = queue.firstIndex(where: { $0.id == cur.id }) {
             queueIndex = idx
         }
@@ -313,7 +322,9 @@ final class GlowPlayerManager: ObservableObject {
         }
     }
 
-    private func loadAndStart(video: VideoItem, audioOnly: Bool, startFromBeginning: Bool = false) async {
+    private func loadAndStart(video: VideoItem, audioOnly: Bool, startFromBeginning: Bool = false,
+                              prepared: MusicCrossfade.Prepared? = nil) async {
+        crossfade.cancel()
         let token = UUID()
         currentLoadToken = token
         hasRetriedCurrentStream = false
@@ -342,10 +353,12 @@ final class GlowPlayerManager: ObservableObject {
         chapters = []
         comments = []
         commentsToken = nil
+        isLoadingComments = false
         sponsorSegments = []
         skippedSegmentIDs = []
         voteCounts = nil
         lyrics = nil
+        isLoadingLyrics = false
         availableAudioTracks = []
         activeAudioTrackName = "Original"
         hlsAudioOptionMap = [:]
@@ -357,6 +370,44 @@ final class GlowPlayerManager: ObservableObject {
         legibleGroup = nil
         isMutedBySponsorBlock = false
         player.isMuted = false
+
+        if let prepared {
+            statusObservation?.invalidate()
+            if let timeObserver { player.removeTimeObserver(timeObserver) }
+            player = prepared.player
+            configureTimeObserver()
+            currentResolution = prepared.resolution
+            selectedQuality = prepared.resolution?.audioOptions.first
+            sponsorSegments = prepared.segments
+            let elapsed = player.currentTime().seconds
+            currentTime = elapsed.isFinite ? elapsed : 0
+            if let length = player.currentItem?.duration.seconds, length.isFinite { duration = length }
+            isPlaying = true
+            isLoading = false
+            updateNowPlaying(video: video)
+            if let item = player.currentItem {
+                statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+                    Task { @MainActor in
+                        guard let self, self.currentLoadToken == token,
+                              observed === self.player.currentItem, observed.status == .failed else { return }
+                        await self.retryCurrentStream(video: video, resumeSeconds: self.currentTime, token: token)
+                    }
+                }
+            }
+            if prepared.resolution != nil {
+                let enabled = LocalStore.shared.settings.sponsorBlockEnabled
+                async let segments = fetchSponsorSegmentsIfEnabled(videoId: video.id, enabled: enabled)
+                async let next = InnerTubeService.shared.fetchWatchNext(videoId: video.id)
+                let metadata = try? await next
+                let fetched = await segments
+                guard currentLoadToken == token else { return }
+                sponsorSegments = fetched
+                relatedVideos = metadata?.related ?? []
+                chapters = metadata?.chapters ?? []
+            }
+            await fetchLyricsForCurrent()
+            return
+        }
 
         // 1) Check offline download first (100% instant, zero network).
         if let offline = LocalStore.shared.download(for: video.id) {
@@ -507,6 +558,7 @@ final class GlowPlayerManager: ObservableObject {
         qualityCap: VideoQualityCap = .auto,
         token: UUID? = nil
     ) {
+        crossfade.cancel()
         statusObservation?.invalidate()
         let loadToken = token ?? currentLoadToken
         var options: [String: Any] = [:]
@@ -883,6 +935,7 @@ final class GlowPlayerManager: ObservableObject {
     }
 
     func seek(to seconds: Double) {
+        crossfade.cancel()
         let clamped: Double
         if isLiveStream && seekableEnd > seekableStart {
             clamped = max(seekableStart, min(seekableEnd, seconds))
@@ -933,6 +986,13 @@ final class GlowPlayerManager: ObservableObject {
         }
     }
 
+    private func playQueuedVideo(at index: Int) {
+        guard queue.indices.contains(index) else { return }
+        let item = queue[index]
+        let audioOnly = isAudioMode
+        Task { await loadAndStart(video: item, audioOnly: audioOnly) }
+    }
+
     func playNext() {
         if repeatMode == .one, let current = currentVideo {
             seek(to: 0)
@@ -944,15 +1004,15 @@ final class GlowPlayerManager: ObservableObject {
         if shuffleEnabled && queue.count > 1 {
             let next = queue.indices.filter { $0 != queueIndex }.randomElement() ?? 0
             queueIndex = next
-            Task { await loadAndStart(video: queue[next], audioOnly: isAudioMode) }
+            playQueuedVideo(at: next)
             return
         }
         if queueIndex + 1 < queue.count {
             queueIndex += 1
-            Task { await loadAndStart(video: queue[queueIndex], audioOnly: isAudioMode) }
+            playQueuedVideo(at: queueIndex)
         } else if repeatMode == .all, !queue.isEmpty {
             queueIndex = 0
-            Task { await loadAndStart(video: queue[0], audioOnly: isAudioMode) }
+            playQueuedVideo(at: 0)
         } else if LocalStore.shared.settings.autoplayEnabled, let nextRelated = relatedVideos.first {
             playVideo(nextRelated, openPlayer: false)
         }
@@ -965,13 +1025,15 @@ final class GlowPlayerManager: ObservableObject {
         }
         if queueIndex > 0 && queueIndex - 1 < queue.count {
             queueIndex -= 1
-            Task { await loadAndStart(video: queue[queueIndex], audioOnly: isAudioMode) }
+            playQueuedVideo(at: queueIndex)
         } else {
             seek(to: 0)
         }
     }
 
     func stop() {
+        crossfade.cancel()
+        currentLoadToken = UUID()
         saveCurrentProgress()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -1019,13 +1081,15 @@ final class GlowPlayerManager: ObservableObject {
 
     func fetchLyricsForCurrent() async {
         guard let video = currentVideo, !isLoadingLyrics else { return }
+        let token = currentLoadToken
         isLoadingLyrics = true
-        defer { isLoadingLyrics = false }
-        lyrics = await LyricsService.shared.fetchLyrics(
+        defer { if token == currentLoadToken { isLoadingLyrics = false } }
+        let result = await LyricsService.shared.fetchLyrics(
             title: video.title,
             artist: video.channelName,
             durationSeconds: Int(duration > 0 ? duration : Double(video.durationSeconds))
         )
+        if token == currentLoadToken { lyrics = result }
     }
 
     // MARK: - SponsorBlock Observer
@@ -1083,11 +1147,21 @@ final class GlowPlayerManager: ObservableObject {
 
     // MARK: - Observers & Lock Screen
 
+    private var nextForCrossfade: VideoItem? {
+        guard crossfadeSeconds > 0, isPlaying, isAudioMode, currentVideo?.isMusic == true,
+              !isLoading, !isLiveStream, !isUsingWebFallback, !shuffleEnabled, repeatMode != .one,
+              playbackSpeed == 1, !player.isExternalPlaybackActive,
+              queue.indices.contains(queueIndex), queue[queueIndex].id == currentVideo?.id,
+              queue.indices.contains(queueIndex + 1) else { return nil }
+        let next = queue[queueIndex + 1]
+        return next.isMusic && !next.isLive && !next.isShort ? next : nil
+    }
+
     private func configureTimeObserver() {
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
-        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak observed = player] time in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.player === observed else { return }
                 let secs = time.seconds
                 guard secs.isFinite else { return }
                 self.currentTime = secs
@@ -1109,6 +1183,11 @@ final class GlowPlayerManager: ObservableObject {
                     }
                 }
 
+                if let next = self.nextForCrossfade, let length = self.player.currentItem?.duration.seconds,
+                   length.isFinite, length > Double(self.crossfadeSeconds * 2) {
+                    self.crossfade.update(source: self.player, next: next, remaining: length - secs,
+                                          seconds: Double(self.crossfadeSeconds))
+                }
                 self.evaluateSponsorBlock(at: secs)
                 if Date().timeIntervalSince(self.lastSavedHistoryAt) > 10 {
                     self.saveCurrentProgress()
@@ -1127,10 +1206,17 @@ final class GlowPlayerManager: ObservableObject {
                   let endedItem = notification.object as? AVPlayerItem,
                   endedItem === self.player.currentItem else { return }
             Task { @MainActor in
+                guard endedItem === self.player.currentItem else { return }
                 if let video = self.currentVideo {
                     GlowNeuroEngine.shared.recordWatch(video: video, completionRatio: 1.0)
                     LocalStore.shared.recordHistory(video: video, positionSeconds: self.duration, durationSeconds: self.duration)
                 }
+                if let next = self.nextForCrossfade, let ready = self.crossfade.take(id: next.id) {
+                    self.queueIndex += 1
+                    await self.loadAndStart(video: next, audioOnly: true, prepared: ready)
+                    return
+                }
+                self.crossfade.cancel()
                 self.playNext()
             }
         }

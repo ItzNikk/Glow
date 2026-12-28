@@ -25,6 +25,10 @@ struct SearchView: View {
     @State private var searchTask: Task<Void, Never>?
     @State private var loadMoreTask: Task<Void, Never>?
 
+    init(initialFilter: SearchFilter = .all) {
+        _filter = State(initialValue: initialFilter)
+    }
+
     private var savedSearches: [String] {
         store.isIncognito ? store.incognitoSearches : store.recentSearches
     }

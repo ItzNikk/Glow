@@ -9,6 +9,10 @@ workflows:
       vars:
         XCODE_SCHEME: "Glow"
 
+    cache:
+      cache_paths:
+        - ~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex
+
     triggering:
       events:
         - push
@@ -19,7 +23,7 @@ workflows:
         - pattern: "main"
           include: true
           source: true
-      cancel_previous_builds: false
+      cancel_previous_builds: true
 
     scripts:
       - name: Compute unique Glow iOS version and tag
@@ -63,7 +67,7 @@ workflows:
         script: |
           set -euo pipefail
           cd ios
-          xcodebuild archive \
+          if ! xcodebuild archive \
             -project Glow.xcodeproj \
             -scheme "$XCODE_SCHEME" \
             -configuration Release \
@@ -73,7 +77,12 @@ workflows:
             CURRENT_PROJECT_VERSION="$BUILD_NUM" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO
+            SWIFT_ENABLE_EXPLICIT_MODULES=YES \
+            COMPILATION_CACHE_ENABLE_CACHING=YES \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee archive.log; then
+            grep -E 'error:|fatal error:|Undefined symbols|ld: ' archive.log | tail -n 40 || tail -n 40 archive.log
+            exit 1
+          fi
 
       - name: Package unsigned IPA for Sideloadly
         script: |

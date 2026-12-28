@@ -32,11 +32,25 @@ struct MusicPlayerSheet: View {
                 case .lyrics:
                     LyricsView()
                 case .queue:
-                    queuePanel
+                    PlaybackQueue()
                 }
             }
             .padding(.top, 12)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Picker("Crossfade", selection: $player.crossfadeSeconds) {
+                            Text("Off").tag(0)
+                            ForEach([2, 4, 6, 8, 10], id: \.self) { seconds in
+                                Text("\(seconds) seconds").tag(seconds)
+                            }
+                        }
+                    } label: {
+                        Label(player.crossfadeSeconds == 0 ? "Crossfade" : "Crossfade \(player.crossfadeSeconds)s",
+                              systemImage: "waveform.path")
+                            .labelStyle(.titleAndIcon)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     AirPlayButton(tintColor: .label)
                         .frame(width: 28, height: 28)
@@ -148,47 +162,6 @@ struct MusicPlayerSheet: View {
             }
 
             Spacer(minLength: 16)
-        }
-    }
-
-    private var queuePanel: some View {
-        List {
-            ForEach(Array(player.queue.enumerated()), id: \.element.id) { idx, item in
-                Button {
-                    player.queueIndex = idx
-                    player.playVideo(item, openPlayer: false)
-                } label: {
-                    HStack(spacing: 12) {
-                        AsyncThumbView(url: item.highResThumbnailURL, cornerRadius: 8)
-                            .frame(width: 44, height: 44)
-                            .clipped()
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title)
-                                .font(.subheadline.weight(player.currentVideo?.id == item.id ? .bold : .regular))
-                                .foregroundStyle(player.currentVideo?.id == item.id ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
-                                .lineLimit(1)
-                            Text(item.channelName)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-            .onDelete { offsets in
-                player.removeFromQueue(at: offsets)
-            }
-            .onMove { source, destination in
-                player.moveInQueue(from: source, to: destination)
-            }
-        }
-        .listStyle(.plain)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                EditButton()
-            }
         }
     }
 }

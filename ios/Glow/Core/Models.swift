@@ -567,6 +567,7 @@ enum ResumePlaybackMode: String, Codable, CaseIterable, Identifiable {
 enum GlowDefaultTab: String, Codable, CaseIterable, Identifiable {
     case home
     case shorts
+    case music
     case you
 
     var id: String { rawValue }
@@ -575,6 +576,7 @@ enum GlowDefaultTab: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .home: return "Home"
         case .shorts: return "Shorts"
+        case .music: return "Music"
         case .you: return "You"
         }
     }

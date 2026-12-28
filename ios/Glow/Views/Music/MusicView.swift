@@ -8,6 +8,19 @@ struct MusicView: View {
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
 
+    private var sections: [(title: String, items: [VideoItem])] {
+        var local: [(title: String, items: [VideoItem])] = []
+        if !store.isIncognito {
+            let recent = store.history.lazy.map(\.video).filter(\.isMusic).prefix(16)
+            if !recent.isEmpty { local.append(("Listen again", Array(recent))) }
+            let liked = store.favorites.filter(\.isMusic)
+            if !liked.isEmpty { local.append(("Liked songs", liked)) }
+            let offline = store.downloads.filter { $0.isAudioOnly || $0.video.isMusic }.map(\.video)
+            if !offline.isEmpty { local.append(("Downloads", offline)) }
+        }
+        return local + shelves
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 24) {
@@ -16,9 +29,14 @@ struct MusicView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 60)
                 } else if let errorMessage, shelves.isEmpty {
-                    ContentUnavailableView("Couldn't Load Music", systemImage: "music.note", description: Text(errorMessage))
-                } else {
-                    ForEach(shelves, id: \.title) { shelf in
+                    VStack {
+                        Text(errorMessage).font(.callout).foregroundStyle(.secondary)
+                        Button("Retry") { Task { await loadMusic() } }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                Group {
+                    ForEach(Array(sections.enumerated()), id: \.offset) { _, shelf in
                         VStack(alignment: .leading, spacing: 12) {
                             HStack {
                                 Text(shelf.title)
@@ -37,7 +55,7 @@ struct MusicView: View {
                             .padding(.horizontal)
 
                             ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(alignment: .top, spacing: 14) {
+                                LazyHStack(alignment: .top, spacing: 14) {
                                     ForEach(shelf.items) { track in
                                         Button {
                                             player.playMusic(track, inQueue: shelf.items)
@@ -74,6 +92,15 @@ struct MusicView: View {
         }
         .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         .navigationTitle("Music")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    SearchView(initialFilter: .music)
+                } label: {
+                    Label("Search music", systemImage: "magnifyingglass")
+                }
+            }
+        }
         .enableInteractivePopGesture()
         .refreshable {
             await loadMusic()
@@ -89,12 +116,10 @@ struct MusicView: View {
         guard !isLoading else { return }
         isLoading = true
         errorMessage = nil
-        let task = Task {
-            try await InnerTubeService.shared.fetchMusicHome()
-        }
         defer { isLoading = false }
         do {
-            let fetched = try await task.value
+            let fetched = try await InnerTubeService.shared.fetchMusicHome()
+            try Task.checkCancellation()
             if !fetched.isEmpty {
                 shelves = fetched
             } else if shelves.isEmpty {
