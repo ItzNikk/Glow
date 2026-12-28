@@ -41,6 +41,8 @@ final class LocalStore: ObservableObject {
 
     private let fm = FileManager.default
     private var isHydratingChannels = false
+    private let ioQueue = DispatchQueue(label: "io.github.glow.store.io", qos: .utility)
+    private var pendingSaveTask: Task<Void, Never>?
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
@@ -200,7 +202,7 @@ final class LocalStore: ObservableObject {
         guard profiles.contains(where: { $0.id == id }) else { return }
         if activeProfileId == id && !isIncognito { return }
         if !isIncognito {
-            save()
+            saveNow()
         }
         let sharedDownloads = downloads
         let sharedSettings = settings
@@ -284,6 +286,21 @@ final class LocalStore: ObservableObject {
     }
 
     func save() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.flushSnapshot(synchronous: false)
+        }
+    }
+
+    func saveNow() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        flushSnapshot(synchronous: true)
+    }
+
+    private func flushSnapshot(synchronous: Bool) {
         let snap = Snapshot(
             history: history,
             favorites: favorites,
@@ -296,8 +313,18 @@ final class LocalStore: ObservableObject {
             seenUploadIDs: seenUploadIDs,
             settings: settings
         )
-        guard let data = try? encoder.encode(snap) else { return }
-        try? data.write(to: stateFileURL, options: [.atomic])
+        let targetURL = stateFileURL
+        let writeWork: @Sendable () -> Void = {
+            let localEncoder = JSONEncoder()
+            localEncoder.dateEncodingStrategy = .iso8601
+            guard let data = try? localEncoder.encode(snap) else { return }
+            try? data.write(to: targetURL, options: [.atomic])
+        }
+        if synchronous {
+            ioQueue.sync(execute: writeWork)
+        } else {
+            ioQueue.async(execute: writeWork)
+        }
     }
 
     func markAllNotificationsRead() {

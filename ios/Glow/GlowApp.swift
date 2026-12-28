@@ -3,6 +3,7 @@ import AVFoundation
 
 @main
 struct GlowApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store = LocalStore.shared
     @StateObject private var player = GlowPlayerManager.shared
     @StateObject private var neuro = GlowNeuroEngine.shared
@@ -33,6 +34,12 @@ struct GlowApp: App {
                     if store.settings.subscriptionNotificationsEnabled {
                         notifier.scheduleBackgroundRefresh()
                         await notifier.checkForNewUploads(sendLocalAlerts: true)
+                    }
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .inactive || phase == .background {
+                        player.saveProgressNow()
+                        store.saveNow()
                     }
                 }
         }

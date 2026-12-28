@@ -528,31 +528,35 @@ actor InnerTubeService {
             }
         }
 
-        // If WEB search returned completely empty (e.g. sensitive/explicit query filtered on web),
-        // retry once with the Android mobile client using Restricted Mode off.
+        // If WEB search returned completely empty (e.g. sensitive query filtered on web),
+        // retry with Android/iOS mobile clients (which return `videoWithContextRenderer` nodes).
         if bundle.videos.isEmpty && bundle.shorts.isEmpty && bundle.channels.isEmpty && bundle.playlists.isEmpty {
-            var mobileBody: [String: Any] = [
-                "context": YouTubeClientConfig.androidMobile.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
-                "query": query,
-                "contentCheckOk": true,
-                "racyCheckOk": true
-            ]
-            if let params = body["params"] {
-                mobileBody["params"] = params
-            }
-            if let mobileJSON = try? await postJSON(
-                urlString: "\(YouTubeClientConfig.apiYouTube)search",
-                client: .androidMobile,
-                origin: YouTubeClientConfig.originYouTube,
-                body: mobileBody
-            ) {
-                let parsed = InnerTubeParsers.parseSearchBundle(from: mobileJSON, isMusic: filter == .music)
-                if !parsed.videos.isEmpty || !parsed.shorts.isEmpty || !parsed.channels.isEmpty || !parsed.playlists.isEmpty {
-                    bundle = filter == .shorts
-                        ? SearchResultsBundle(videos: [], channels: [], playlists: [], shorts: Self.normalizeShortsSearchItems(from: parsed))
-                        : parsed
-                    if nextContinuation == nil {
-                        nextContinuation = InnerTubeParsers.parseFeedContinuationToken(from: mobileJSON)
+            let fallbackClients: [YouTubeClientConfig] = [.androidMobile, .iOS]
+            for fallbackClient in fallbackClients {
+                var mobileBody: [String: Any] = [
+                    "context": fallbackClient.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
+                    "query": query,
+                    "contentCheckOk": true,
+                    "racyCheckOk": true
+                ]
+                if filter == .channels || filter == .playlists || filter == .shorts, let params = body["params"] {
+                    mobileBody["params"] = params
+                }
+                if let mobileJSON = try? await postJSON(
+                    urlString: "\(YouTubeClientConfig.apiYouTube)search",
+                    client: fallbackClient,
+                    origin: YouTubeClientConfig.originYouTube,
+                    body: mobileBody
+                ) {
+                    let parsed = InnerTubeParsers.parseSearchBundle(from: mobileJSON, isMusic: filter == .music)
+                    if !parsed.videos.isEmpty || !parsed.shorts.isEmpty || !parsed.channels.isEmpty || !parsed.playlists.isEmpty {
+                        bundle = filter == .shorts
+                            ? SearchResultsBundle(videos: [], channels: [], playlists: [], shorts: Self.normalizeShortsSearchItems(from: parsed))
+                            : parsed
+                        if nextContinuation == nil {
+                            nextContinuation = InnerTubeParsers.parseFeedContinuationToken(from: mobileJSON)
+                        }
+                        break
                     }
                 }
             }

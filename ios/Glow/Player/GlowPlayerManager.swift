@@ -90,6 +90,9 @@ final class GlowPlayerManager: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var resumePromptTask: Task<Void, Never>?
     private var currentLoadToken = UUID()
+    private var hasRetriedCurrentStream = false
+    private var neuroWatchVideoID: String?
+    private var neuroWatchHighestTier: Int = 0
     private var hlsAudioOptionMap: [String: AVMediaSelectionOption] = [:]
     private var m4aAudioOptionMap: [String: StreamOption] = [:]
     private var audibleGroup: AVMediaSelectionGroup?
@@ -237,10 +240,15 @@ final class GlowPlayerManager: ObservableObject {
     private func loadAndStart(video: VideoItem, audioOnly: Bool, startFromBeginning: Bool = false) async {
         let token = UUID()
         currentLoadToken = token
+        hasRetriedCurrentStream = false
 
         evaluateSwitchOutcome()
         saveCurrentProgress()
         dismissResumePrompt()
+        neuroWatchVideoID = video.id
+        neuroWatchHighestTier = 0
+        activeSkipButtonSegment = nil
+        activeSponsorToast = nil
         currentVideo = video
         currentResolution = nil
         selectedQuality = nil
@@ -277,7 +285,7 @@ final class GlowPlayerManager: ObservableObject {
             let localURL = LocalStore.shared.localURL(for: offline)
             sponsorSegments = offline.sponsorSegments
             let resume = resolveResumeBehavior(for: video.id, isLive: false, startFromBeginning: startFromBeginning)
-            startAsset(url: localURL, userAgent: nil, resumeSeconds: resume)
+            startAsset(url: localURL, userAgent: nil, resumeSeconds: resume, token: token)
             isLoading = false
             updateNowPlaying(video: video)
             return
@@ -334,7 +342,7 @@ final class GlowPlayerManager: ObservableObject {
 
             selectedQuality = option
             let resume = resolveResumeBehavior(for: video.id, isLive: resolution.isLive, startFromBeginning: startFromBeginning)
-            startAsset(url: streamURL, userAgent: option.userAgent, resumeSeconds: resume, qualityCap: preferredCap)
+            startAsset(url: streamURL, userAgent: option.userAgent, resumeSeconds: resume, qualityCap: preferredCap, token: token)
             isLoading = false
             updateNowPlaying(video: updatedVideo)
             if resume > 0 || startFromBeginning {
@@ -380,9 +388,11 @@ final class GlowPlayerManager: ObservableObject {
         url: URL,
         userAgent: String?,
         resumeSeconds: Double,
-        qualityCap: VideoQualityCap = .auto
+        qualityCap: VideoQualityCap = .auto,
+        token: UUID? = nil
     ) {
         statusObservation?.invalidate()
+        let loadToken = token ?? currentLoadToken
         var options: [String: Any] = [:]
         if !url.isFileURL {
             options[AVURLAssetAllowsExpensiveNetworkAccessKey] = true
@@ -416,6 +426,18 @@ final class GlowPlayerManager: ObservableObject {
                         await self.refreshAvailableCaptionTracks(for: observedItem)
                     }
                 } else if observedItem.status == .failed {
+                    guard self.currentLoadToken == loadToken else { return }
+                    if !url.isFileURL,
+                       !self.hasRetriedCurrentStream,
+                       let video = self.currentVideo {
+                        self.hasRetriedCurrentStream = true
+                        let resumeAt = max(resumeSeconds, self.currentTime)
+                        self.showToast("Reconnecting stream…")
+                        Task { @MainActor in
+                            await self.retryCurrentStream(video: video, resumeSeconds: resumeAt, token: loadToken)
+                        }
+                        return
+                    }
                     self.errorMessage = observedItem.error?.localizedDescription ?? "Playback failed."
                     self.isPlaying = false
                 }
@@ -430,6 +452,33 @@ final class GlowPlayerManager: ObservableObject {
         player.play()
         player.rate = Float(playbackSpeed)
         isPlaying = true
+    }
+
+    private func retryCurrentStream(video: VideoItem, resumeSeconds: Double, token: UUID) async {
+        guard currentLoadToken == token else { return }
+        let settings = LocalStore.shared.settings
+        do {
+            let resolution = try await InnerTubeService.shared.resolveStreams(videoId: video.id, preferHLS: settings.preferHLS)
+            guard currentLoadToken == token else { return }
+            currentResolution = resolution
+            let picked: StreamOption?
+            if isAudioMode || activeQualityCap == .audioOnly {
+                picked = resolution.audioOptions.first ?? resolution.videoOptions.first
+            } else {
+                picked = resolution.videoOptions.first ?? resolution.audioOptions.first
+            }
+            guard let option = picked, let streamURL = option.parsedURL else {
+                errorMessage = "Playback failed after retry."
+                isPlaying = false
+                return
+            }
+            selectedQuality = option
+            startAsset(url: streamURL, userAgent: option.userAgent, resumeSeconds: resumeSeconds, qualityCap: activeQualityCap, token: token)
+        } catch {
+            guard currentLoadToken == token else { return }
+            errorMessage = error.localizedDescription
+            isPlaying = false
+        }
     }
 
     private func applyQualityCap(_ cap: VideoQualityCap, to item: AVPlayerItem) {
@@ -984,7 +1033,24 @@ final class GlowPlayerManager: ObservableObject {
         lastSavedHistoryAt = Date()
         let ratio = duration > 0 ? min(1.0, currentTime / duration) : 0
         LocalStore.shared.recordHistory(video: video, positionSeconds: currentTime, durationSeconds: duration)
-        if ratio >= 0.2 {
+        // Record meaningful milestones only once per video instead of every 10s
+        // so long videos do not disproportionately skew taste weights.
+        if neuroWatchVideoID != video.id {
+            neuroWatchVideoID = video.id
+            neuroWatchHighestTier = 0
+        }
+        let tier: Int
+        if ratio >= 0.95 {
+            tier = 3
+        } else if ratio >= 0.60 {
+            tier = 2
+        } else if ratio >= 0.20 {
+            tier = 1
+        } else {
+            tier = 0
+        }
+        if tier > neuroWatchHighestTier {
+            neuroWatchHighestTier = tier
             GlowNeuroEngine.shared.recordWatch(video: video, completionRatio: ratio)
         }
     }
@@ -1018,6 +1084,20 @@ final class GlowPlayerManager: ObservableObject {
             Task { @MainActor in self?.seek(to: posEvent.positionTime) }
             return .success
         }
+        center.skipForwardCommand.isEnabled = true
+        center.skipForwardCommand.preferredIntervals = [10]
+        center.skipForwardCommand.addTarget { [weak self] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
+            Task { @MainActor in self?.skipBy(interval) }
+            return .success
+        }
+        center.skipBackwardCommand.isEnabled = true
+        center.skipBackwardCommand.preferredIntervals = [10]
+        center.skipBackwardCommand.addTarget { [weak self] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
+            Task { @MainActor in self?.skipBy(-interval) }
+            return .success
+        }
     }
 
     private func updateNowPlaying(video: VideoItem) {
@@ -1033,8 +1113,7 @@ final class GlowPlayerManager: ObservableObject {
         let videoID = video.id
         if let url = video.highResThumbnailURL {
             Task.detached(priority: .utility) {
-                guard let (data, _) = try? await URLSession.shared.data(from: url),
-                      let image = UIImage(data: data) else { return }
+                guard let image = await GlowImageLoader.shared.image(for: url, maxPixelSize: 600) else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 await MainActor.run { [weak self] in
                     guard let self, self.currentVideo?.id == videoID else { return }

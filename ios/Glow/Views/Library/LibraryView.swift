@@ -22,7 +22,7 @@ struct LibraryView: View {
             if store.isIncognito {
                 GlowIncognitoBar {
                     GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                    withAnimation(.easeOut(duration: 0.18)) {
                         store.setIncognito(false)
                     }
                 }
@@ -55,7 +55,7 @@ struct LibraryView: View {
                     }
                 }
                 .padding(.bottom, 110)
-                .animation(.spring(response: 0.32, dampingFraction: 0.84), value: store.isIncognito)
+                .animation(.easeOut(duration: 0.18), value: store.isIncognito)
             }
             .glowProgressiveEdgeBlur(.top, enabled: store.settings.progressiveBlurEnabled)
         }
@@ -80,8 +80,8 @@ struct LibraryView: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             Text("You")
-                .font(.title3.weight(.heavy))
-                .tracking(-0.3)
+                .font(GlowFont.wordmark)
+                .tracking(-0.5)
 
             Spacer()
 
@@ -210,7 +210,7 @@ struct LibraryView: View {
 
                 Button {
                     GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                    withAnimation(.easeOut(duration: 0.18)) {
                         store.setIncognito(!store.isIncognito)
                     }
                 } label: {
@@ -404,7 +404,7 @@ struct LibraryView: View {
 
             Button(role: .destructive) {
                 GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                withAnimation(.easeOut(duration: 0.18)) {
                     store.removeHistoryEntry(videoId: video.id)
                 }
             } label: {
@@ -654,7 +654,7 @@ struct LibraryCollectionView: View {
         ) {
             Button("Clear All History", role: .destructive) {
                 GlowHaptics.success(enabled: store.settings.hapticsEnabled)
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                withAnimation(.easeOut(duration: 0.18)) {
                     store.clearHistory()
                     searchText = ""
                 }
@@ -772,7 +772,7 @@ struct LibraryCollectionView: View {
 
                 Button(role: .destructive) {
                     GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                    withAnimation(.easeOut(duration: 0.18)) {
                         store.removeHistoryEntry(videoId: video.id)
                     }
                 } label: {

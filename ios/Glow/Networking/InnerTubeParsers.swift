@@ -107,6 +107,7 @@ enum InnerTubeParsers {
         let keys: Set<String> = [
             "videoRenderer",
             "compactVideoRenderer",
+            "videoWithContextRenderer",
             "lockupViewModel",
             "channelRenderer",
             "playlistRenderer",
@@ -128,6 +129,10 @@ enum InnerTubeParsers {
             switch key {
             case "videoRenderer", "compactVideoRenderer":
                 if let item = parseVideoRenderer(obj), seenVideoIds.insert(item.id).inserted {
+                    videos.append(item)
+                }
+            case "videoWithContextRenderer":
+                if let item = parseVideoWithContextRenderer(obj), seenVideoIds.insert(item.id).inserted {
                     videos.append(item)
                 }
             case "lockupViewModel":
@@ -176,6 +181,44 @@ enum InnerTubeParsers {
 
     static func parseVideos(from json: [String: Any], isMusic: Bool = false) -> [VideoItem] {
         parseSearchBundle(from: json, isMusic: isMusic).videos
+    }
+
+    static func parseVideoWithContextRenderer(_ obj: [String: Any]) -> VideoItem? {
+        guard let videoId = obj["videoId"] as? String, !videoId.isEmpty else { return nil }
+        let title = text(from: obj["headline"] ?? obj["title"])
+        guard !title.isEmpty else { return nil }
+
+        let ownerNode = obj["shortBylineText"] ?? obj["longBylineText"] ?? obj["ownerText"]
+        let channelName = text(from: ownerNode)
+        let channelId = extractBrowseId(from: ownerNode) ?? ""
+        let lengthText = text(from: obj["lengthText"])
+        let viewText = text(from: obj["shortViewCountText"] ?? obj["viewCountText"])
+        let published = text(from: obj["publishedTimeText"])
+        let isLive = viewText.lowercased().contains("watching") || hasLiveBadge(obj)
+        let thumb = bestThumbnail(from: obj["thumbnail"], fallbackVideoId: videoId)
+        let durationSeconds = GlowFormat.parseDuration(lengthText)
+        let isShort = checkIsShort(obj: obj, durationSeconds: durationSeconds)
+        let channelAvatar = bestThumbnail(
+            from: firstNode(in: obj, path: ["channelThumbnail", "channelThumbnailWithLinkRenderer", "thumbnail"])
+                ?? obj["avatar"]
+        )
+
+        return VideoItem(
+            id: videoId,
+            title: title,
+            channelName: channelName,
+            channelId: channelId,
+            channelAvatarURL: channelAvatar,
+            thumbnailURL: thumb,
+            durationSeconds: durationSeconds,
+            durationText: isLive ? "LIVE" : lengthText,
+            viewCountText: viewText,
+            viewCount: GlowFormat.parseViewCount(viewText),
+            publishedText: published,
+            isShort: isShort,
+            isLive: isLive,
+            isMusic: false
+        )
     }
 
     static func parseVideoRenderer(_ obj: [String: Any]) -> VideoItem? {

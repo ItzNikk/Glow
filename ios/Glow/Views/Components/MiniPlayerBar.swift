@@ -18,7 +18,7 @@ struct FloatingMiniPlayer: View {
         case left, right
     }
 
-    private static let motionSpring = Animation.spring(response: 0.32, dampingFraction: 0.84)
+    private static let motionSpring = Animation.spring(response: 0.26, dampingFraction: 0.92)
 
     @State private var corner: Corner = .bottomRight
     @State private var stashedEdge: StashEdge? = nil

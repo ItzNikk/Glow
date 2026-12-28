@@ -374,7 +374,8 @@ struct HomeView: View {
                     } label: {
                         VStack(spacing: 8) {
                             Text(tab.rawValue)
-                                .font(.system(size: 15, weight: isSelected ? .bold : .medium))
+                                .font(GlowFont.tab)
+                                .fontWeight(isSelected ? .bold : .medium)
                                 .foregroundStyle(isSelected ? Color.primary : Color.secondary)
                             if isSelected {
                                 Rectangle()

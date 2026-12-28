@@ -353,6 +353,7 @@ struct SettingsView: View {
         }
         .listStyle(.insetGrouped)
         .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
+        .enableInteractivePopGesture()
         .navigationTitle("Settings")
         .sheet(isPresented: $showProfileSwitcher) {
             ProfileSwitcherSheet()

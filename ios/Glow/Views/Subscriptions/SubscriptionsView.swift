@@ -11,7 +11,7 @@ struct SubscriptionsView: View {
             if store.isIncognito {
                 GlowIncognitoBar {
                     GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                    withAnimation(.easeOut(duration: 0.18)) {
                         store.setIncognito(false)
                     }
                 }
@@ -71,12 +71,13 @@ struct SubscriptionsView: View {
                 }
                 .padding(.top, 8)
                 .padding(.bottom, 100)
-                .animation(.spring(response: 0.32, dampingFraction: 0.84), value: isLoading)
-                .animation(.spring(response: 0.32, dampingFraction: 0.84), value: store.isIncognito)
+                .animation(.easeOut(duration: 0.18), value: isLoading)
+                .animation(.easeOut(duration: 0.18), value: store.isIncognito)
             }
             .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         }
         .navigationTitle("Subscriptions")
+        .enableInteractivePopGesture()
         .refreshable {
             guard !store.isIncognito else { return }
             await loadFeed()
