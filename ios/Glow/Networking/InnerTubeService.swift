@@ -1415,7 +1415,7 @@ actor InnerTubeService {
                 body: webBody,
                 useStreamSession: true,
                 allowAccountAuth: true
-            ), let parsed = parseStreamResolution(from: json, videoId: videoId, client: .web, preferHLS: preferHLS) {
+            ), let parsed = extractStreamResolution(from: json, videoId: videoId, client: .web, preferHLS: preferHLS) {
                 return parsed
             }
         }
