@@ -277,22 +277,80 @@ actor InnerTubeService {
         return (page.bundle.videos.filter { !$0.isShort }, page.continuation)
     }
 
-    func fetchMusicHome() async throws -> [(title: String, items: [VideoItem])] {
+    func fetchMusicHome(seeds: [String] = [], mood: String? = nil) async throws -> [(title: String, items: [VideoItem])] {
         let _ = await ensureVisitorData()
+        let cleanMood = mood?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // When a mood chip is active, build tailored shelves for that mood in one bounded round.
+        if let cleanMood, !cleanMood.isEmpty, cleanMood.lowercased() != "all" {
+            let moodQueries: [(String, String)] = [
+                ("\(cleanMood) picks", "\(cleanMood) music mix official audio"),
+                ("Trending in \(cleanMood)", "best \(cleanMood) songs 2026"),
+                ("\(cleanMood) playlists & sessions", "\(cleanMood) playlist songs")
+            ]
+            var moodShelves: [(title: String, items: [VideoItem])] = []
+            await withTaskGroup(of: (Int, String, [VideoItem]).self) { group in
+                for (idx, pair) in moodQueries.enumerated() {
+                    group.addTask {
+                        let bundle = try? await self.search(query: pair.1, filter: .music)
+                        let items = Array((bundle?.videos ?? []).prefix(16))
+                        return (idx, pair.0, items)
+                    }
+                }
+                var raw: [(Int, String, [VideoItem])] = []
+                for await item in group where !item.2.isEmpty {
+                    raw.append(item)
+                }
+                moodShelves = raw.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2) }
+            }
+            if !moodShelves.isEmpty { return moodShelves }
+        }
+
+        // Base anonymous YouTube Music home shelves (`FEmusic_home`).
         let client = YouTubeClientConfig.webRemix
         let body: [String: Any] = [
             "context": client.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
             "browseId": "FEmusic_home"
         ]
-        let json = try await postJSON(
+        var baseShelves: [(title: String, items: [VideoItem])] = []
+        if let json = try? await postJSON(
             urlString: YouTubeClientConfig.apiYouTubeMusic + "browse",
             client: client,
             origin: YouTubeClientConfig.originYouTubeMusic,
             body: body
-        )
-        let shelves = InnerTubeParsers.musicShelves(from: json)
-        if !shelves.isEmpty { return shelves }
+        ) {
+            baseShelves = InnerTubeParsers.musicShelves(from: json)
+        }
         try Task.checkCancellation()
+
+        // Enrich with personalized on-device seed shelves (music search history / top artists) — zero account cookies.
+        let cleanSeeds = Array(
+            seeds
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .prefix(2)
+        )
+        var personalizedShelves: [(title: String, items: [VideoItem])] = []
+        if !cleanSeeds.isEmpty {
+            await withTaskGroup(of: (Int, String, [VideoItem]).self) { group in
+                for (idx, seed) in cleanSeeds.enumerated() {
+                    group.addTask {
+                        let bundle = try? await self.search(query: seed, filter: .music)
+                        let items = Array((bundle?.videos ?? []).prefix(16))
+                        return (idx, "Because you like \(seed)", items)
+                    }
+                }
+                var raw: [(Int, String, [VideoItem])] = []
+                for await item in group where !item.2.isEmpty {
+                    raw.append(item)
+                }
+                personalizedShelves = raw.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2) }
+            }
+        }
+
+        let merged = personalizedShelves + baseShelves
+        if !merged.isEmpty { return merged }
+
         let fallback = try await search(query: "trending songs", filter: .music)
         return fallback.videos.isEmpty ? [] : [("Trending songs", fallback.videos)]
     }

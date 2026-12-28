@@ -25,12 +25,22 @@ struct SearchView: View {
     @State private var searchTask: Task<Void, Never>?
     @State private var loadMoreTask: Task<Void, Never>?
 
-    init(initialFilter: SearchFilter = .all) {
+    private let initialQuery: String
+
+    init(initialFilter: SearchFilter = .all, initialQuery: String = "") {
         _filter = State(initialValue: initialFilter)
+        self.initialQuery = initialQuery
+    }
+
+    private var isMusicSearch: Bool {
+        filter == .music
     }
 
     private var savedSearches: [String] {
-        store.isIncognito ? store.incognitoSearches : store.recentSearches
+        if isMusicSearch {
+            return store.isIncognito ? store.musicIncognitoSearches : store.musicRecentSearches
+        }
+        return store.isIncognito ? store.incognitoSearches : store.recentSearches
     }
 
     private var isResultsEmptyForFilter: Bool {
@@ -120,10 +130,16 @@ struct SearchView: View {
         .onAppear {
             if !didAutoFocus {
                 didAutoFocus = true
-                autoFocusTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    guard !Task.isCancelled else { return }
-                    isFieldFocused = true
+                let seed = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !seed.isEmpty {
+                    query = seed
+                    runSearch(seed)
+                } else {
+                    autoFocusTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        guard !Task.isCancelled else { return }
+                        isFieldFocused = true
+                    }
                 }
             }
         }
@@ -176,7 +192,7 @@ struct SearchView: View {
                     .accessibilityLabel("Back")
 
                     HStack(spacing: 6) {
-                        TextField("Search Glow", text: $query)
+                        TextField(isMusicSearch ? "Search music, artists, albums" : "Search Glow", text: $query)
                             .focused($isFieldFocused)
                             .font(.subheadline)
                             .submitLabel(.search)
@@ -290,26 +306,42 @@ struct SearchView: View {
         VStack(alignment: .leading, spacing: 8) {
             if savedSearches.isEmpty {
                 ContentUnavailableView(
-                    store.isIncognito ? "Incognito Search" : "Search YouTube & Music",
-                    systemImage: store.isIncognito ? "eyeglasses" : "magnifyingglass",
+                    store.isIncognito
+                        ? (isMusicSearch ? "Incognito Music Search" : "Incognito Search")
+                        : (isMusicSearch ? "Search Music" : "Search YouTube & Music"),
+                    systemImage: store.isIncognito ? "eyeglasses" : (isMusicSearch ? "music.note" : "magnifyingglass"),
                     description: Text(
                         store.isIncognito
                             ? "Searches stay in this session only and clear when Incognito turns off."
-                            : "Ad-free, private, zero Google account required."
+                            : (isMusicSearch
+                               ? "Music searches stay separate from your video search history."
+                               : "Ad-free, private, zero Google account required.")
                     )
                 )
                 .padding(.top, 48)
             } else {
                 HStack {
-                    Text(store.isIncognito ? "Session searches" : "Recent")
+                    Text(
+                        store.isIncognito
+                            ? (isMusicSearch ? "Session music searches" : "Session searches")
+                            : (isMusicSearch ? "Recent music" : "Recent")
+                    )
                         .font(.headline)
                     Spacer()
                     Button("Clear") {
                         GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                        if store.isIncognito {
-                            store.clearIncognitoSearches()
+                        if isMusicSearch {
+                            if store.isIncognito {
+                                store.clearMusicIncognitoSearches()
+                            } else {
+                                store.clearMusicRecentSearches()
+                            }
                         } else {
-                            store.clearRecentSearches()
+                            if store.isIncognito {
+                                store.clearIncognitoSearches()
+                            } else {
+                                store.clearRecentSearches()
+                            }
                         }
                     }
                     .font(.subheadline)
@@ -764,10 +796,18 @@ struct SearchView: View {
 
     private func deleteSavedSearch(_ item: String) {
         GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-        if store.isIncognito {
-            store.removeIncognitoSearch(item)
+        if isMusicSearch {
+            if store.isIncognito {
+                store.removeMusicIncognitoSearch(item)
+            } else {
+                store.removeMusicRecentSearch(item)
+            }
         } else {
-            store.removeRecentSearch(item)
+            if store.isIncognito {
+                store.removeIncognitoSearch(item)
+            } else {
+                store.removeRecentSearch(item)
+            }
         }
     }
 
@@ -810,16 +850,21 @@ struct SearchView: View {
 
         let activeFilter = filter
         let recordForNormalMode = !store.isIncognito
+        let isMusic = activeFilter == .music
         searchTask = Task {
             defer {
                 if activeSearchID == searchID {
                     isLoading = false
                 }
             }
-            // Save search history asynchronously after starting so @Published list updates never interrupt submit.
-            store.addRecentSearch(trimmed)
-            if recordForNormalMode {
-                neuro.recordSearch(query: trimmed)
+            // Keep Music search history strictly separate from video search history & video taste weights.
+            if isMusic {
+                store.addMusicRecentSearch(trimmed)
+            } else {
+                store.addRecentSearch(trimmed)
+                if recordForNormalMode {
+                    neuro.recordSearch(query: trimmed)
+                }
             }
 
             do {

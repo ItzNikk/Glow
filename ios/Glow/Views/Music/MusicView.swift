@@ -5,90 +5,185 @@ struct MusicView: View {
     @EnvironmentObject private var store: LocalStore
 
     @State private var shelves: [(title: String, items: [VideoItem])] = []
+    @State private var selectedMood: String = "All"
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
+    @State private var showNewPlaylistAlert = false
+    @State private var newPlaylistName = ""
+    @State private var navigateToMusicSearchQuery: String? = nil
+
+    private let moods: [String] = ["All", "Chill", "Workout", "Focus", "Party", "Sad", "Acoustic"]
+
+    // MARK: - On-Device Personalized State
+
+    private var savedMusicSearches: [String] {
+        store.isIncognito ? store.musicIncognitoSearches : store.musicRecentSearches
+    }
+
+    private var likedSongs: [VideoItem] {
+        guard !store.isIncognito else { return [] }
+        return store.favorites.filter(\.isMusic)
+    }
+
+    private var recentMusic: [VideoItem] {
+        guard !store.isIncognito else { return [] }
+        var seen = Set<String>()
+        var out: [VideoItem] = []
+        for entry in store.history where entry.video.isMusic {
+            if seen.insert(entry.video.id).inserted {
+                out.append(entry.video)
+                if out.count >= 16 { break }
+            }
+        }
+        return out
+    }
+
+    private var offlineSongs: [VideoItem] {
+        guard !store.isIncognito else { return [] }
+        return store.downloads.filter { $0.isAudioOnly || $0.video.isMusic }.map(\.video)
+    }
+
+    private var musicPlaylists: [UserPlaylist] {
+        guard !store.isIncognito else { return [] }
+        return store.playlists.filter { pl in
+            pl.items.contains(where: \.isMusic) || pl.title.localizedCaseInsensitiveContains("music") || pl.title.localizedCaseInsensitiveContains("mix")
+        }
+    }
+
+    private var topArtistSeeds: [String] {
+        guard !store.isIncognito else { return [] }
+        var counts: [String: Int] = [:]
+        for track in likedSongs {
+            let name = track.channelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { counts[name, default: 0] += 3 }
+        }
+        for track in recentMusic {
+            let name = track.channelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { counts[name, default: 0] += 1 }
+        }
+        return counts
+            .sorted { $0.value > $1.value }
+            .prefix(2)
+            .map(\.key)
+    }
+
+    private var personalSeeds: [String] {
+        guard !store.isIncognito else { return [] }
+        var seeds: [String] = []
+        var seen = Set<String>()
+        for q in store.musicRecentSearches.prefix(2) {
+            let key = q.lowercased()
+            if seen.insert(key).inserted { seeds.append(q) }
+        }
+        for artist in topArtistSeeds {
+            let key = artist.lowercased()
+            if seen.insert(key).inserted { seeds.append(artist) }
+        }
+        return Array(seeds.prefix(2))
+    }
+
+    private var smartMixTracks: [VideoItem] {
+        var seen = Set<String>()
+        var pool: [VideoItem] = []
+        for list in [likedSongs, recentMusic, offlineSongs] {
+            for item in list where seen.insert(item.id).inserted {
+                pool.append(item)
+            }
+        }
+        for shelf in shelves {
+            for item in shelf.items.prefix(8) where seen.insert(item.id).inserted {
+                pool.append(item)
+            }
+        }
+        return pool
+    }
+
+    private var discoveryRadioTracks: [VideoItem] {
+        let watchedIDs = Set(recentMusic.map(\.id))
+        var seen = Set<String>()
+        var fresh: [VideoItem] = []
+        for shelf in shelves {
+            for item in shelf.items where !watchedIDs.contains(item.id) && seen.insert(item.id).inserted {
+                fresh.append(item)
+                if fresh.count >= 20 { return fresh }
+            }
+        }
+        return fresh
+    }
+
+    private var autoMixes: [(id: String, title: String, subtitle: String, icon: String, color: Color, items: [VideoItem])] {
+        var list: [(String, String, String, String, Color, [VideoItem])] = []
+        if !smartMixTracks.isEmpty {
+            list.append(("smart", "Smart Mix", "Your taste + discovery", "sparkles", .red, smartMixTracks))
+        }
+        if !likedSongs.isEmpty {
+            list.append(("liked", "Liked Songs", "\(likedSongs.count) tracks", "heart.fill", .pink, likedSongs))
+        }
+        if !recentMusic.isEmpty {
+            list.append(("recent", "Listen Again", "\(recentMusic.count) played", "clock.arrow.circlepath", .orange, recentMusic))
+        }
+        if !offlineSongs.isEmpty {
+            list.append(("offline", "Offline Mix", "\(offlineSongs.count) downloaded", "arrow.down.circle.fill", .green, offlineSongs))
+        }
+        if !discoveryRadioTracks.isEmpty {
+            list.append(("radio", "Discovery Radio", "Fresh tracks for you", "radio.fill", .blue, discoveryRadioTracks))
+        }
+        return list
+    }
 
     private var sections: [(title: String, items: [VideoItem])] {
         var local: [(title: String, items: [VideoItem])] = []
-        if !store.isIncognito {
-            let recent = store.history.lazy.map(\.video).filter(\.isMusic).prefix(16)
-            if !recent.isEmpty { local.append(("Listen again", Array(recent))) }
-            let liked = store.favorites.filter(\.isMusic)
-            if !liked.isEmpty { local.append(("Liked songs", liked)) }
-            let offline = store.downloads.filter { $0.isAudioOnly || $0.video.isMusic }.map(\.video)
-            if !offline.isEmpty { local.append(("Downloads", offline)) }
+        if selectedMood == "All" && !store.isIncognito {
+            if !recentMusic.isEmpty { local.append(("Listen again", recentMusic)) }
+            if !likedSongs.isEmpty { local.append(("Liked songs", likedSongs)) }
+            if !offlineSongs.isEmpty { local.append(("Downloads", offlineSongs)) }
         }
         return local + shelves
     }
 
+    // MARK: - Body
+
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 24) {
+            LazyVStack(alignment: .leading, spacing: 22) {
+                smartPlayBanner
+
+                moodChipBar
+
+                if !savedMusicSearches.isEmpty && selectedMood == "All" {
+                    musicSearchHistoryChips
+                }
+
+                if selectedMood == "All" && !autoMixes.isEmpty {
+                    autoMixesSection
+                }
+
+                if selectedMood == "All" && !store.isIncognito {
+                    playlistsSection
+                }
+
                 if isLoading && shelves.isEmpty {
-                    ProgressView("Loading YouTube Music…")
+                    ProgressView("Loading Music…")
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 60)
+                        .padding(.vertical, 48)
                 } else if let errorMessage, shelves.isEmpty {
-                    VStack {
+                    VStack(spacing: 10) {
                         Text(errorMessage).font(.callout).foregroundStyle(.secondary)
-                        Button("Retry") { Task { await loadMusic() } }
+                        Button("Retry") { Task { await loadMusic(force: true) } }
+                            .glowGlassProminentButtonStyle()
                     }
                     .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
                 }
-                Group {
-                    ForEach(Array(sections.enumerated()), id: \.offset) { _, shelf in
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Text(shelf.title)
-                                    .font(.title3.bold())
-                                Spacer()
-                                Button {
-                                    if let first = shelf.items.first {
-                                        player.playMusic(first, inQueue: shelf.items)
-                                    }
-                                } label: {
-                                    Label("Play", systemImage: "play.fill")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .glowGlassButtonStyle()
-                            }
-                            .padding(.horizontal)
 
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(alignment: .top, spacing: 14) {
-                                    ForEach(shelf.items) { track in
-                                        Button {
-                                            player.playMusic(track, inQueue: shelf.items)
-                                        } label: {
-                                            VStack(alignment: .leading, spacing: 6) {
-                                                AsyncThumbView(url: track.highResThumbnailURL, cornerRadius: 12)
-                                                    .frame(width: 148, height: 148)
-                                                    .clipped()
-                                                Text(track.title)
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(1)
-                                                    .frame(width: 148, alignment: .leading)
-                                                Text(track.channelName)
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                                    .lineLimit(1)
-                                                    .frame(width: 148, alignment: .leading)
-                                            }
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                .padding(.horizontal)
-                            }
-                        }
-                    }
+                ForEach(Array(sections.enumerated()), id: \.offset) { _, shelf in
+                    musicShelfView(title: shelf.title, items: shelf.items)
                 }
             }
             .padding(.top, 8)
-            .padding(.bottom, 100)
+            .padding(.bottom, 108)
             .animation(.easeOut(duration: 0.18), value: isLoading)
-            .animation(.easeOut(duration: 0.18), value: shelves.isEmpty)
+            .animation(.easeOut(duration: 0.18), value: selectedMood)
         }
         .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         .navigationTitle("Music")
@@ -101,24 +196,332 @@ struct MusicView: View {
                 }
             }
         }
+        .navigationDestination(isPresented: Binding(
+            get: { navigateToMusicSearchQuery != nil },
+            set: { if !$0 { navigateToMusicSearchQuery = nil } }
+        )) {
+            SearchView(initialFilter: .music, initialQuery: navigateToMusicSearchQuery ?? "")
+        }
+        .alert("New Music Playlist", isPresented: $showNewPlaylistAlert) {
+            TextField("Playlist name", text: $newPlaylistName)
+            Button("Create") {
+                let name = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty {
+                    store.createPlaylist(name: name)
+                }
+                newPlaylistName = ""
+            }
+            Button("Cancel", role: .cancel) {
+                newPlaylistName = ""
+            }
+        }
         .enableInteractivePopGesture()
         .refreshable {
-            await loadMusic()
+            await loadMusic(force: true)
         }
-        .task {
-            if shelves.isEmpty {
-                await loadMusic()
+        .task(id: selectedMood) {
+            await loadMusic(force: true)
+        }
+    }
+
+    // MARK: - Sections
+
+    private var smartPlayBanner: some View {
+        HStack(spacing: 12) {
+            Button {
+                startSmartPlay()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .font(.subheadline.weight(.bold))
+                    Text("Smart Play")
+                        .font(.subheadline.weight(.bold))
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(Color.red, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(smartMixTracks.isEmpty && isLoading)
+
+            Button {
+                startShufflePlay()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "shuffle")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Shuffle")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(Color(.secondarySystemBackground), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(smartMixTracks.isEmpty)
+        }
+        .padding(.horizontal)
+    }
+
+    private var moodChipBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(moods, id: \.self) { mood in
+                    let isSelected = selectedMood == mood
+                    Button {
+                        guard selectedMood != mood else { return }
+                        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                        selectedMood = mood
+                    } label: {
+                        Text(mood)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(isSelected ? Color(.systemBackground) : .primary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(
+                                isSelected ? Color.primary : Color(.secondarySystemBackground),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    private var musicSearchHistoryChips: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(store.isIncognito ? "Session music searches" : "Recent music searches")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Clear") {
+                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                    if store.isIncognito {
+                        store.clearMusicIncognitoSearches()
+                    } else {
+                        store.clearMusicRecentSearches()
+                    }
+                }
+                .font(.caption.weight(.semibold))
+            }
+            .padding(.horizontal)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(savedMusicSearches.prefix(12), id: \.self) { term in
+                        Button {
+                            navigateToMusicSearchQuery = term
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: store.isIncognito ? "eyeglasses" : "clock")
+                                    .font(.caption2)
+                                Text(term)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color(.secondarySystemBackground), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal)
             }
         }
     }
 
-    private func loadMusic() async {
-        guard !isLoading else { return }
+    private var autoMixesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Made for You")
+                .font(.title3.bold())
+                .padding(.horizontal)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 12) {
+                    ForEach(autoMixes, id: \.id) { mix in
+                        Button {
+                            GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                            let shuffled = mix.id == "smart" || mix.id == "radio" ? mix.items.shuffled() : mix.items
+                            if let first = shuffled.first {
+                                player.playMusic(first, inQueue: shuffled)
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(mix.color.opacity(0.16))
+                                        .frame(width: 148, height: 92)
+                                    Image(systemName: mix.icon)
+                                        .font(.title.weight(.semibold))
+                                        .foregroundStyle(mix.color)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(mix.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(mix.subtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .frame(width: 148, alignment: .leading)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
+    }
+
+    private var playlistsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Music Playlists")
+                    .font(.title3.bold())
+                Spacer()
+                Button {
+                    newPlaylistName = ""
+                    showNewPlaylistAlert = true
+                } label: {
+                    Label("New", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .glowGlassButtonStyle()
+            }
+            .padding(.horizontal)
+
+            if musicPlaylists.isEmpty {
+                Text("Create a playlist or like songs to build your music library.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 12) {
+                        ForEach(musicPlaylists) { pl in
+                            NavigationLink(value: AppRoute.playlist(pl.id, pl.title)) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    if let cover = pl.items.first?.highResThumbnailURL {
+                                        AsyncThumbView(url: cover, cornerRadius: 12)
+                                            .frame(width: 132, height: 132)
+                                            .clipped()
+                                    } else {
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(Color(.secondarySystemBackground))
+                                                .frame(width: 132, height: 132)
+                                            Image(systemName: "music.note.list")
+                                                .font(.title2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Text(pl.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .frame(width: 132, alignment: .leading)
+                                    Text("\(pl.items.count) tracks")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 132, alignment: .leading)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal)
+                }
+            }
+        }
+    }
+
+    private func musicShelfView(title: String, items: [VideoItem]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(title)
+                    .font(.title3.bold())
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    if let first = items.first {
+                        player.playMusic(first, inQueue: items)
+                    }
+                } label: {
+                    Label("Play", systemImage: "play.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .glowGlassButtonStyle()
+            }
+            .padding(.horizontal)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(items) { track in
+                        Button {
+                            player.playMusic(track, inQueue: items)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                AsyncThumbView(url: track.highResThumbnailURL, cornerRadius: 12)
+                                    .frame(width: 148, height: 148)
+                                    .clipped()
+                                Text(track.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .frame(width: 148, alignment: .leading)
+                                Text(track.channelName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .frame(width: 148, alignment: .leading)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func startSmartPlay() {
+        let mix = smartMixTracks.shuffled()
+        guard let first = mix.first else { return }
+        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+        player.playMusic(first, inQueue: mix)
+    }
+
+    private func startShufflePlay() {
+        let mix = smartMixTracks.shuffled()
+        guard let first = mix.first else { return }
+        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+        player.playMusic(first, inQueue: mix)
+        if !player.shuffleEnabled {
+            player.toggleShuffle()
+        }
+    }
+
+    private func loadMusic(force: Bool = false) async {
+        if isLoading && !force { return }
         isLoading = true
         errorMessage = nil
+        let moodArg = selectedMood == "All" ? nil : selectedMood
+        let seedsArg = store.isIncognito ? [] : personalSeeds
         defer { isLoading = false }
         do {
-            let fetched = try await InnerTubeService.shared.fetchMusicHome()
+            let fetched = try await InnerTubeService.shared.fetchMusicHome(seeds: seedsArg, mood: moodArg)
             try Task.checkCancellation()
             if !fetched.isEmpty {
                 shelves = fetched

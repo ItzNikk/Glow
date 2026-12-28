@@ -13,6 +13,7 @@ final class LocalStore: ObservableObject {
     @Published var bookmarkedShorts: [VideoItem] = []
     @Published var downloads: [OfflineDownload] = []
     @Published var recentSearches: [String] = []
+    @Published var musicRecentSearches: [String] = []
     @Published var notifications: [NotificationItem] = []
     @Published var seenUploadIDs: [String: [String]] = [:]
     @Published var settings: AppSettings = AppSettings()
@@ -22,6 +23,7 @@ final class LocalStore: ObservableObject {
     @Published var activeProfileId: String = GlowProfile.defaultID
     @Published var isIncognito: Bool = false
     @Published var incognitoSearches: [String] = []
+    @Published var musicIncognitoSearches: [String] = []
     @Published var profileRevision: Int = 0
 
     // O(1) lookup indexes so large Takeout imports (25k+ history entries) never lag scroll/rendering.
@@ -105,6 +107,7 @@ final class LocalStore: ObservableObject {
         var bookmarkedShorts: [VideoItem]
         var downloads: [OfflineDownload]
         var recentSearches: [String]
+        var musicRecentSearches: [String]?
         var notifications: [NotificationItem]?
         var seenUploadIDs: [String: [String]]?
         var settings: AppSettings
@@ -146,6 +149,7 @@ final class LocalStore: ObservableObject {
         YouTubeAuthManager.setIncognito(enabled)
         if !enabled {
             incognitoSearches.removeAll()
+            musicIncognitoSearches.removeAll()
         }
         profileRevision += 1
     }
@@ -222,6 +226,7 @@ final class LocalStore: ObservableObject {
         playlists = []
         bookmarkedShorts = []
         recentSearches = []
+        musicRecentSearches = []
         notifications = []
         seenUploadIDs = [:]
         rebuildIndexes()
@@ -257,6 +262,7 @@ final class LocalStore: ObservableObject {
             fm.fileExists(atPath: downloadsDirectory.appendingPathComponent($0.localFileName).path)
         }
         recentSearches = snap.recentSearches
+        musicRecentSearches = snap.musicRecentSearches ?? []
         notifications = snap.notifications ?? []
         seenUploadIDs = snap.seenUploadIDs ?? [:]
         settings = snap.settings
@@ -315,6 +321,7 @@ final class LocalStore: ObservableObject {
             bookmarkedShorts: bookmarkedShorts,
             downloads: downloads,
             recentSearches: recentSearches,
+            musicRecentSearches: musicRecentSearches,
             notifications: notifications,
             seenUploadIDs: seenUploadIDs,
             settings: settings
@@ -731,6 +738,51 @@ final class LocalStore: ObservableObject {
         incognitoSearches.removeAll()
     }
 
+    // MARK: - Music Recent Searches (isolated from video search history)
+
+    func addMusicRecentSearch(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if isIncognito {
+            addMusicIncognitoSearch(trimmed)
+            return
+        }
+        musicRecentSearches.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        musicRecentSearches.insert(trimmed, at: 0)
+        if musicRecentSearches.count > 20 {
+            musicRecentSearches = Array(musicRecentSearches.prefix(20))
+        }
+        save()
+    }
+
+    func removeMusicRecentSearch(_ query: String) {
+        musicRecentSearches.removeAll { $0.caseInsensitiveCompare(query) == .orderedSame }
+        save()
+    }
+
+    func clearMusicRecentSearches() {
+        musicRecentSearches.removeAll()
+        save()
+    }
+
+    func addMusicIncognitoSearch(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        musicIncognitoSearches.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        musicIncognitoSearches.insert(trimmed, at: 0)
+        if musicIncognitoSearches.count > 12 {
+            musicIncognitoSearches = Array(musicIncognitoSearches.prefix(12))
+        }
+    }
+
+    func removeMusicIncognitoSearch(_ query: String) {
+        musicIncognitoSearches.removeAll { $0.caseInsensitiveCompare(query) == .orderedSame }
+    }
+
+    func clearMusicIncognitoSearches() {
+        musicIncognitoSearches.removeAll()
+    }
+
     // MARK: - Export / Import Backup
 
     func exportBackupJSON() -> Data? {
@@ -778,7 +830,9 @@ final class LocalStore: ObservableObject {
         bookmarkedShorts.removeAll()
         downloads.removeAll()
         recentSearches.removeAll()
+        musicRecentSearches.removeAll()
         incognitoSearches.removeAll()
+        musicIncognitoSearches.removeAll()
         rebuildIndexes()
         GlowNeuroEngine.shared.reset()
         save()
