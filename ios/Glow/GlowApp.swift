@@ -42,6 +42,9 @@ struct GlowApp: App {
                         store.saveNow()
                     }
                 }
+                .onOpenURL { url in
+                    player.handleIncomingURL(url)
+                }
         }
     }
 

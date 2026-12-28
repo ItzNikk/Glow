@@ -68,6 +68,7 @@ final class GlowPlayerManager: ObservableObject {
     @Published var homeScrollTopTick: Int = 0
     @Published var homeRefreshTick: Int = 0
     @Published var returnFromShortsTick: Int = 0
+    @Published var pendingDeepLinkRoute: AppRoute? = nil
 
     @Published var isVideoSheetPresented: Bool = false
     @Published var isMusicSheetPresented: Bool = false
@@ -108,6 +109,77 @@ final class GlowPlayerManager: ObservableObject {
     }
 
     // MARK: - Playback Entry Points
+
+    func handleIncomingURL(_ url: URL) {
+        guard let dest = YouTubeLinkParser.parse(url: url) else { return }
+        openLinkDestination(dest)
+    }
+
+    @discardableResult
+    func openYouTubeLink(_ raw: String) -> Bool {
+        guard let dest = YouTubeLinkParser.parse(raw) else { return false }
+        openLinkDestination(dest)
+        return true
+    }
+
+    func openLinkDestination(_ destination: YouTubeLinkDestination) {
+        switch destination {
+        case .video(let id, let startSeconds, let isMusic):
+            let stub = VideoItem(
+                id: id,
+                title: "Loading video…",
+                channelName: "",
+                channelId: "",
+                channelAvatarURL: "",
+                thumbnailURL: "https://i.ytimg.com/vi/\(id)/hqdefault.jpg",
+                durationSeconds: 0,
+                durationText: "",
+                viewCountText: "",
+                viewCount: 0,
+                publishedText: "",
+                isShort: false,
+                isLive: false,
+                isMusic: isMusic
+            )
+            playVideo(stub, openPlayer: true, startFromBeginning: startSeconds != nil)
+            if let startSeconds, startSeconds > 0 {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    if self.currentVideo?.id == id {
+                        self.seek(to: startSeconds)
+                    }
+                }
+            }
+        case .short(let id):
+            let stub = VideoItem(
+                id: id,
+                title: "Short",
+                channelName: "",
+                channelId: "",
+                channelAvatarURL: "",
+                thumbnailURL: "https://i.ytimg.com/vi/\(id)/hqdefault.jpg",
+                durationSeconds: 0,
+                durationText: "",
+                viewCountText: "",
+                viewCount: 0,
+                publishedText: "",
+                isShort: true,
+                isLive: false,
+                isMusic: false
+            )
+            openShort(stub, inQueue: [stub])
+        case .playlist(let id):
+            pendingDeepLinkRoute = .playlist(id, "Playlist")
+        case .channelId(let id):
+            pendingDeepLinkRoute = .channel(id, "Channel")
+        case .channelURL(let urlString, let displayName):
+            Task { @MainActor in
+                if let resolved = await InnerTubeService.shared.resolveChannelId(fromURL: urlString), !resolved.isEmpty {
+                    self.pendingDeepLinkRoute = .channel(resolved, displayName)
+                }
+            }
+        }
+    }
 
     func playVideo(_ video: VideoItem, openPlayer: Bool = true, queue newQueue: [VideoItem]? = nil, startFromBeginning: Bool = false, forceVideoPlayer: Bool = false) {
         if video.isShort && openPlayer && !forceVideoPlayer {

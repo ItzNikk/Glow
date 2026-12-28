@@ -203,7 +203,7 @@ private struct YouTubeLoginWebView: UIViewRepresentable {
     let onPageLoaded: () -> Void
 
     private static let loginURL = URL(
-        string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F"
+        string: "https://accounts.google.com/AccountChooser?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F"
     )!
 
     func makeCoordinator() -> Coordinator {

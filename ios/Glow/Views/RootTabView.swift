@@ -17,6 +17,7 @@ struct RootTabView: View {
     @StateObject private var shortsController = ShortsFeedController()
     @State private var selectedTab: GlowTab = .home
     @State private var previousTab: GlowTab = .home
+    @State private var homePath: [AppRoute] = []
     @State private var didApplyDefaultTab: Bool = false
     @State private var lastHomeTapAt: Date = .distantPast
     @State private var isUnlocked: Bool = true
@@ -99,6 +100,15 @@ struct RootTabView: View {
         .onChange(of: player.pendingShortID) { _, newID in
             if newID != nil && selectedTab == .shorts {
                 shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+            }
+        }
+        .onChange(of: player.pendingDeepLinkRoute) { _, route in
+            guard let route else { return }
+            player.pendingDeepLinkRoute = nil
+            selectedTab = .home
+            previousTab = .home
+            if homePath.last != route {
+                homePath.append(route)
             }
         }
         .onChange(of: player.isVideoSheetPresented) { _, presented in
@@ -185,7 +195,7 @@ struct RootTabView: View {
     private var baseTabView: some View {
         TabView(selection: tabSelectionBinding) {
             Tab("Home", systemImage: "house.fill", value: GlowTab.home) {
-                NavigationStack {
+                NavigationStack(path: $homePath) {
                     HomeView()
                         .navigationDestination(for: AppRoute.self) { route in
                             RouteDestinationView(route: route)

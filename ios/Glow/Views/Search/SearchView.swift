@@ -51,9 +51,37 @@ struct SearchView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let parsedLink = YouTubeLinkParser.parse(trimmedQuery)
                     let showSuggestions = !suggestions.isEmpty && !trimmedQuery.isEmpty && (submittedQuery.isEmpty || (isFieldFocused && trimmedQuery != submittedQuery))
 
-                    if showSuggestions {
+                    if parsedLink != nil {
+                        Button {
+                            openParsedLink(trimmedQuery)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "link.circle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(.tint)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Open YouTube link in Glow")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(trimmedQuery)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(14)
+                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .padding(.horizontal)
+                        }
+                        .buttonStyle(.plain)
+                    } else if showSuggestions {
                         suggestionsList
                     } else if isLoading {
                         ProgressView("Searching…")
@@ -739,9 +767,24 @@ struct SearchView: View {
         }
     }
 
+    private func openParsedLink(_ raw: String) {
+        isFieldFocused = false
+        suggestions = []
+        if player.openYouTubeLink(raw) {
+            GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+        }
+    }
+
     private func runSearch(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        // If the user pasted a YouTube video, Short, channel, or playlist URL, open it natively inside Glow
+        // (keeping playback in-app so SponsorBlock works automatically).
+        if YouTubeLinkParser.parse(trimmed) != nil {
+            openParsedLink(trimmed)
+            return
+        }
 
         autoFocusTask?.cancel()
         suggestionTask?.cancel()

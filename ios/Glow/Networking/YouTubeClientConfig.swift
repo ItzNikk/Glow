@@ -37,6 +37,14 @@ struct YouTubeClientConfig {
         userAgent: webUserAgent
     )
 
+    static let webEmbedded = YouTubeClientConfig(
+        clientName: "WEB_EMBEDDED_PLAYER",
+        clientVersion: "1.20261123.00.00",
+        clientId: "56",
+        userAgent: webUserAgent,
+        platform: "DESKTOP"
+    )
+
     /// Primary direct-URL client (from Flow's InnerTubeVideoStreamExtractor):
     /// serves direct URLs and live HLS without a PO token or `n` cipher decode.
     static let visionOS = YouTubeClientConfig(
