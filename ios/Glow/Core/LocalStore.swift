@@ -113,6 +113,7 @@ final class LocalStore: ObservableObject {
     private init() {
         loadProfilesRegistry()
         load()
+        YouTubeAuthManager.shared.switchToProfile(id: activeProfileId)
         GlowNeuroEngine.shared.switchToProfile(id: activeProfileId, saveCurrent: false)
         HomeFeedCache.shared.switchToProfile(id: activeProfileId)
     }
@@ -142,6 +143,7 @@ final class LocalStore: ObservableObject {
     func setIncognito(_ enabled: Bool) {
         guard isIncognito != enabled else { return }
         isIncognito = enabled
+        YouTubeAuthManager.setIncognito(enabled)
         if !enabled {
             incognitoSearches.removeAll()
         }
@@ -175,6 +177,7 @@ final class LocalStore: ObservableObject {
               let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
         let wasActive = (activeProfileId == id)
         profiles.remove(at: idx)
+        YouTubeAuthManager.shared.deleteAccountData(forProfileId: id)
         if id != GlowProfile.defaultID {
             let dir = baseDirectory
                 .appendingPathComponent("profiles", isDirectory: true)
@@ -190,6 +193,7 @@ final class LocalStore: ObservableObject {
             let sharedDownloads = downloads
             load()
             downloads = sharedDownloads
+            YouTubeAuthManager.shared.switchToProfile(id: nextID)
             GlowNeuroEngine.shared.switchToProfile(id: nextID, saveCurrent: false)
             HomeFeedCache.shared.switchToProfile(id: nextID)
             profileRevision += 1
@@ -208,6 +212,8 @@ final class LocalStore: ObservableObject {
         let sharedSettings = settings
         activeProfileId = id
         isIncognito = false
+        YouTubeAuthManager.setIncognito(false)
+        YouTubeAuthManager.shared.switchToProfile(id: id)
         incognitoSearches.removeAll()
         saveProfilesRegistry()
         history = []

@@ -4,11 +4,14 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     @EnvironmentObject private var store: LocalStore
     @EnvironmentObject private var neuro: GlowNeuroEngine
+    @ObservedObject private var ytAuth = YouTubeAuthManager.shared
 
     @State private var showExporter = false
     @State private var showImporter = false
     @State private var showWipeConfirm = false
     @State private var showProfileSwitcher = false
+    @State private var showYouTubeSignIn = false
+    @State private var showSignOutConfirm = false
     @State private var backupDocument: GlowJSONDocument?
     @State private var statusMessage: String?
 
@@ -100,6 +103,57 @@ struct SettingsView: View {
                 )) {
                     settingsLabel("Incognito Mode", icon: "eyeglasses", color: .secondary)
                 }
+            }
+
+            Section {
+                if ytAuth.isSignedIn {
+                    HStack {
+                        settingsLabel("YouTube Session Active", icon: "checkmark.shield.fill", color: .green)
+                        Spacer()
+                        Text(store.activeProfile.name)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        if let date = ytAuth.signedInAt {
+                            Text("• \(date.formatted(.dateTime.month(.abbreviated).day()))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $ytAuth.useAccountForRequests) {
+                        settingsLabel("Use Account (non-Incognito)", icon: "key.fill", color: .blue)
+                    }
+
+                    Button {
+                        showYouTubeSignIn = true
+                    } label: {
+                        settingsLabel("Refresh Sign-In", icon: "arrow.clockwise", color: .orange)
+                            .foregroundStyle(.primary)
+                    }
+
+                    Button(role: .destructive) {
+                        showSignOutConfirm = true
+                    } label: {
+                        settingsLabel("Sign Out & Wipe Cookies", icon: "rectangle.portrait.and.arrow.right", color: .red)
+                    }
+                } else {
+                    Button {
+                        showYouTubeSignIn = true
+                    } label: {
+                        HStack {
+                            settingsLabel("Sign In to YouTube", icon: "lock.shield.fill", color: .green)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            } header: {
+                Text("YouTube Account • \(store.activeProfile.name)")
+            } footer: {
+                Text("Each Glow profile stores its own isolated YouTube session in iOS Keychain (This Device Only). Auth headers are sent strictly to youtube.com/music.youtube.com WEB calls, never synced back to Google, and paused automatically in Incognito Mode. Switching profiles switches accounts cleanly; deleting a profile wipes its Keychain cookies.")
             }
 
             Section("Playback & Quality") {
@@ -360,6 +414,27 @@ struct SettingsView: View {
                 .environmentObject(store)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showYouTubeSignIn) {
+            YouTubeSignInSheet { ok in
+                if ok {
+                    statusMessage = "YouTube session saved securely in Keychain."
+                }
+            }
+            .environmentObject(store)
+        }
+        .confirmationDialog(
+            "Sign out of YouTube and wipe all session cookies from Keychain and WebKit?",
+            isPresented: $showSignOutConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Sign Out & Wipe Cookies", role: .destructive) {
+                Task {
+                    await ytAuth.signOut()
+                    statusMessage = "YouTube cookies wiped from Keychain and WebKit."
+                }
+            }
+            Button("Cancel", role: .cancel) {}
         }
         .onChange(of: store.settings) { _, _ in
             store.save()

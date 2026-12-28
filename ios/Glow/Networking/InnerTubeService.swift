@@ -101,7 +101,8 @@ actor InnerTubeService {
         client: YouTubeClientConfig,
         origin: String,
         body: [String: Any],
-        useStreamSession: Bool = false
+        useStreamSession: Bool = false,
+        allowAccountAuth: Bool = false
     ) async throws -> [String: Any] {
         guard let url = URL(string: "\(urlString)?prettyPrint=false") else {
             throw URLError(.badURL)
@@ -120,7 +121,15 @@ actor InnerTubeService {
         if let vd = visitorData, !vd.isEmpty {
             request.setValue(vd, forHTTPHeaderField: "X-Goog-Visitor-Id")
         }
-        if origin == YouTubeClientConfig.originYouTube && (client.clientName == "WEB" || client.clientName == "WEB_REMIX") {
+        // Anonymous-first privacy guard: account cookies are NEVER sent on Home, Trending, Shorts,
+        // Channels, Suggestions, or normal Search/Playback unless a specific caller opts in as a fallback.
+        if allowAccountAuth,
+           (client.clientName == "WEB" || client.clientName == "WEB_REMIX"),
+           let authHeaders = YouTubeAuthManager.authHeaders(forOrigin: origin) {
+            for (header, value) in authHeaders {
+                request.setValue(value, forHTTPHeaderField: header)
+            }
+        } else if origin == YouTubeClientConfig.originYouTube && (client.clientName == "WEB" || client.clientName == "WEB_REMIX") {
             // Explicitly signal Restricted Mode OFF and consent accepted on unauthenticated web requests.
             request.setValue("PREF=f2=8000000; SOCS=CAI", forHTTPHeaderField: "Cookie")
         }
@@ -576,9 +585,39 @@ actor InnerTubeService {
             }
         }
 
-        // Last-resort HTML `ytInitialData` fallback when all InnerTube API search calls return empty.
+        // Last-resort HTML `ytInitialData` fallback (anonymous first).
         if bundle.videos.isEmpty && bundle.shorts.isEmpty && bundle.channels.isEmpty && bundle.playlists.isEmpty {
-            if let htmlBundle = await fetchSearchPageFromHTML(query: query, filter: filter) {
+            if let htmlBundle = await fetchSearchPageFromHTML(query: query, filter: filter, allowAccountAuth: false) {
+                bundle = htmlBundle.bundle
+                if nextContinuation == nil {
+                    nextContinuation = htmlBundle.continuation
+                }
+            }
+        }
+
+        // Targeted authenticated fallback ONLY when anonymous search returned zero results
+        // and the active profile has an optional YouTube session linked (and Incognito is off).
+        if bundle.videos.isEmpty && bundle.shorts.isEmpty && bundle.channels.isEmpty && bundle.playlists.isEmpty,
+           YouTubeAuthManager.authHeaders(forOrigin: YouTubeClientConfig.originYouTube) != nil {
+            if let authJSON = try? await postJSON(
+                urlString: "\(YouTubeClientConfig.apiYouTube)search",
+                client: .web,
+                origin: YouTubeClientConfig.originYouTube,
+                body: body,
+                allowAccountAuth: true
+            ) {
+                let parsed = InnerTubeParsers.parseSearchBundle(from: authJSON, isMusic: filter == .music)
+                if !parsed.videos.isEmpty || !parsed.shorts.isEmpty || !parsed.channels.isEmpty || !parsed.playlists.isEmpty {
+                    bundle = filter == .shorts
+                        ? SearchResultsBundle(videos: [], channels: [], playlists: [], shorts: Self.normalizeShortsSearchItems(from: parsed))
+                        : parsed
+                    if nextContinuation == nil {
+                        nextContinuation = InnerTubeParsers.parseFeedContinuationToken(from: authJSON)
+                    }
+                }
+            }
+            if bundle.videos.isEmpty && bundle.shorts.isEmpty && bundle.channels.isEmpty && bundle.playlists.isEmpty,
+               let htmlBundle = await fetchSearchPageFromHTML(query: query, filter: filter, allowAccountAuth: true) {
                 bundle = htmlBundle.bundle
                 if nextContinuation == nil {
                     nextContinuation = htmlBundle.continuation
@@ -594,7 +633,7 @@ actor InnerTubeService {
         return (bundle, nextContinuation)
     }
 
-    private func fetchSearchPageFromHTML(query: String, filter: SearchFilter) async -> (bundle: SearchResultsBundle, continuation: String?)? {
+    private func fetchSearchPageFromHTML(query: String, filter: SearchFilter, allowAccountAuth: Bool = false) async -> (bundle: SearchResultsBundle, continuation: String?)? {
         guard var comps = URLComponents(string: "https://www.youtube.com/results") else { return nil }
         var items = [URLQueryItem(name: "search_query", value: query)]
         switch filter {
@@ -610,7 +649,14 @@ actor InnerTubeService {
         var request = URLRequest(url: url)
         request.setValue(YouTubeClientConfig.webUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("\(localeHL),\(localeHL)-\(localeGL);q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
-        request.setValue("PREF=f2=8000000; SOCS=CAI", forHTTPHeaderField: "Cookie")
+        if allowAccountAuth,
+           let authHeaders = YouTubeAuthManager.authHeaders(forOrigin: YouTubeClientConfig.originYouTube) {
+            for (header, value) in authHeaders {
+                request.setValue(value, forHTTPHeaderField: header)
+            }
+        } else {
+            request.setValue("PREF=f2=8000000; SOCS=CAI", forHTTPHeaderField: "Cookie")
+        }
 
         guard let (data, resp) = try? await session.data(for: request),
               let http = resp as? HTTPURLResponse,
@@ -1351,6 +1397,27 @@ actor InnerTubeService {
                 usedClient: meta.clientName,
                 clientUserAgent: meta.userAgent
             )
+        }
+
+        // Targeted authenticated WEB fallback ONLY when anonymous clients returned no playable stream
+        // (e.g., age-gated videos). Normal videos never touch the user's Google account session.
+        if YouTubeAuthManager.authHeaders(forOrigin: YouTubeClientConfig.originYouTube) != nil {
+            let webBody: [String: Any] = [
+                "context": YouTubeClientConfig.web.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
+                "videoId": videoId,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            ]
+            if let json = try? await postJSON(
+                urlString: "\(YouTubeClientConfig.apiYouTube)player",
+                client: .web,
+                origin: YouTubeClientConfig.originYouTube,
+                body: webBody,
+                useStreamSession: true,
+                allowAccountAuth: true
+            ), let parsed = parseStreamResolution(from: json, videoId: videoId, client: .web, preferHLS: preferHLS) {
+                return parsed
+            }
         }
 
         throw lastError ?? NSError(

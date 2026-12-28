@@ -19,6 +19,7 @@ extension GlowProfile {
 struct ProfileSwitcherSheet: View {
     @EnvironmentObject private var store: LocalStore
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var ytAuth = YouTubeAuthManager.shared
 
     @State private var showCreateForm = false
     @State private var newName = ""
@@ -81,10 +82,17 @@ struct ProfileSwitcherSheet: View {
                                         .foregroundStyle(.white)
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(profile.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text(isActive ? "Active profile" : "Tap to switch")
+                                    HStack(spacing: 6) {
+                                        Text(profile.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        if ytAuth.isSignedIn(profileId: profile.id) {
+                                            Image(systemName: "checkmark.shield.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(.green)
+                                        }
+                                    }
+                                    Text(isActive ? "Active profile" : (ytAuth.isSignedIn(profileId: profile.id) ? "YouTube linked • Tap to switch" : "Tap to switch"))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
