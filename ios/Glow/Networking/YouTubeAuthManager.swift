@@ -53,7 +53,7 @@ final class YouTubeAuthManager: ObservableObject {
         "LOGIN_INFO"
     ]
 
-    private static let allowedOrigins: Set<String> = [
+    private nonisolated static let allowedOrigins: Set<String> = [
         "https://www.youtube.com",
         "https://music.youtube.com"
     ]
@@ -64,8 +64,8 @@ final class YouTubeAuthManager: ObservableObject {
         var incognito: Bool = false
     }
 
-    private static let cacheLock = NSLock()
-    private static var sharedCache = SharedCache()
+    private nonisolated static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var sharedCache = SharedCache()
 
     private init() {
         switchToProfile(id: GlowProfile.defaultID)
@@ -122,20 +122,20 @@ final class YouTubeAuthManager: ObservableObject {
 
     // MARK: - Thread-safe Read Path (called from actor InnerTubeService)
 
-    static func setIncognito(_ incognito: Bool) {
+    nonisolated static func setIncognito(_ incognito: Bool) {
         cacheLock.lock()
         sharedCache.incognito = incognito
         cacheLock.unlock()
     }
 
-    private static func readSnapshot() -> SharedCache {
+    private nonisolated static func readSnapshot() -> SharedCache {
         cacheLock.lock()
         let snap = sharedCache
         cacheLock.unlock()
         return snap
     }
 
-    private static func updateSharedCache(cookies: [String: String], enabled: Bool, incognito: Bool) {
+    private nonisolated static func updateSharedCache(cookies: [String: String], enabled: Bool, incognito: Bool) {
         cacheLock.lock()
         sharedCache.cookies = cookies
         sharedCache.enabled = enabled
