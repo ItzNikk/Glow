@@ -45,6 +45,22 @@ struct YouTubeClientConfig {
         platform: "DESKTOP"
     )
 
+    static let mweb = YouTubeClientConfig(
+        clientName: "MWEB",
+        clientVersion: "2.20261123.01.00",
+        clientId: "2",
+        userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1",
+        platform: "MOBILE"
+    )
+
+    static let tvEmbedded = YouTubeClientConfig(
+        clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+        clientVersion: "2.0",
+        clientId: "85",
+        userAgent: "Mozilla/5.0 (PlayStation; PlayStation 4/11.50) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15",
+        platform: "TV"
+    )
+
     /// Primary direct-URL client (from Flow's InnerTubeVideoStreamExtractor):
     /// serves direct URLs and live HLS without a PO token or `n` cipher decode.
     static let visionOS = YouTubeClientConfig(

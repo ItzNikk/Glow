@@ -123,7 +123,11 @@ actor InnerTubeService {
         }
         // Anonymous-first privacy guard: account cookies are NEVER sent on Home, Trending, Shorts,
         // Channels, Suggestions, or normal Search/Playback unless a specific caller opts in as a fallback.
-        let isWebClient = client.clientName == "WEB" || client.clientName == "WEB_REMIX" || client.clientName == "WEB_EMBEDDED_PLAYER"
+        let isWebClient = client.clientName == "WEB"
+            || client.clientName == "WEB_REMIX"
+            || client.clientName == "WEB_EMBEDDED_PLAYER"
+            || client.clientName == "MWEB"
+            || client.clientName == "TVHTML5_SIMPLY_EMBEDDED_PLAYER"
         if allowAccountAuth,
            isWebClient,
            let authHeaders = YouTubeAuthManager.authHeaders(forOrigin: origin) {
@@ -1403,13 +1407,24 @@ actor InnerTubeService {
             )
         }
 
-        // Targeted embedded / authenticated WEB fallback ONLY when anonymous clients returned no playable stream
+        // Targeted embedded / authenticated fallback ONLY when anonymous clients returned no playable stream
         // (e.g., age-gated or viewer-discretion "inappropriate" videos). Normal videos never touch the account session.
         if let fallback = await tryWebEmbeddedAndAuthPlayerFallback(videoId: videoId, preferHLS: preferHLS) {
             return fallback
         }
 
-        throw lastError ?? NSError(
+        if let lastErr = lastError {
+            let msg = lastErr.localizedDescription.lowercased()
+            if msg.contains("inappropriate") || msg.contains("age") || msg.contains("sign in") || msg.contains("login") {
+                let hasAuth = YouTubeAuthManager.authHeaders(forOrigin: YouTubeClientConfig.originYouTube) != nil
+                let friendly = hasAuth
+                    ? "YouTube blocked direct playback for this age-restricted video (try Refresh Sign-In in Settings)."
+                    : "Age-restricted video — sign in with a secondary YouTube account in Settings to unlock it."
+                throw NSError(domain: "InnerTube", code: -4, userInfo: [NSLocalizedDescriptionKey: friendly])
+            }
+            throw lastErr
+        }
+        throw NSError(
             domain: "InnerTube",
             code: -3,
             userInfo: [NSLocalizedDescriptionKey: "No playable AVPlayer stream returned by YouTube clients."]
@@ -1419,41 +1434,84 @@ actor InnerTubeService {
     private func tryWebEmbeddedAndAuthPlayerFallback(videoId: String, preferHLS: Bool) async -> StreamResolution? {
         let hasAuth = YouTubeAuthManager.authHeaders(forOrigin: YouTubeClientConfig.originYouTube) != nil
 
-        // 1) Anonymous WEB_EMBEDDED_PLAYER (skips interactive age-gate interstitial on many videos)
-        var embeddedCtx = YouTubeClientConfig.webEmbedded.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData)
-        embeddedCtx["thirdParty"] = ["embedUrl": "https://www.youtube.com/"]
-        let embeddedBody: [String: Any] = [
-            "context": embeddedCtx,
+        let embeddedClients: [YouTubeClientConfig] = [.tvEmbedded, .webEmbedded]
+        // 1) Anonymous embedded clients (TVHTML5_SIMPLY_EMBEDDED_PLAYER & WEB_EMBEDDED_PLAYER)
+        for client in embeddedClients {
+            var ctx = client.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData)
+            ctx["thirdParty"] = ["embedUrl": "https://www.youtube.com/"]
+            let body: [String: Any] = [
+                "context": ctx,
+                "videoId": videoId,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            ]
+            if let json = try? await postJSON(
+                urlString: "\(YouTubeClientConfig.apiYouTube)player",
+                client: client,
+                origin: YouTubeClientConfig.originYouTube,
+                body: body,
+                useStreamSession: true,
+                allowAccountAuth: false
+            ), let parsed = extractStreamResolution(from: json, videoId: videoId, client: client, preferHLS: preferHLS) {
+                return parsed
+            }
+        }
+
+        // 2) Anonymous MWEB (often returns direct HLS manifest on iOS Safari UA)
+        let mwebBody: [String: Any] = [
+            "context": YouTubeClientConfig.mweb.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
             "videoId": videoId,
             "contentCheckOk": true,
             "racyCheckOk": true
         ]
         if let json = try? await postJSON(
             urlString: "\(YouTubeClientConfig.apiYouTube)player",
-            client: .webEmbedded,
+            client: .mweb,
             origin: YouTubeClientConfig.originYouTube,
-            body: embeddedBody,
+            body: mwebBody,
             useStreamSession: true,
             allowAccountAuth: false
-        ), let parsed = extractStreamResolution(from: json, videoId: videoId, client: .webEmbedded, preferHLS: preferHLS) {
+        ), let parsed = extractStreamResolution(from: json, videoId: videoId, client: .mweb, preferHLS: preferHLS) {
             return parsed
         }
 
         guard hasAuth else { return nil }
 
-        // 2) Authenticated WEB_EMBEDDED_PLAYER (uses active profile's optional Keychain session)
+        // 3) Authenticated MWEB (best odds for direct HLS stream on age-gated videos)
         if let json = try? await postJSON(
             urlString: "\(YouTubeClientConfig.apiYouTube)player",
-            client: .webEmbedded,
+            client: .mweb,
             origin: YouTubeClientConfig.originYouTube,
-            body: embeddedBody,
+            body: mwebBody,
             useStreamSession: true,
             allowAccountAuth: true
-        ), let parsed = extractStreamResolution(from: json, videoId: videoId, client: .webEmbedded, preferHLS: preferHLS) {
+        ), let parsed = extractStreamResolution(from: json, videoId: videoId, client: .mweb, preferHLS: preferHLS) {
             return parsed
         }
 
-        // 3) Authenticated WEB /player fallback
+        // 4) Authenticated embedded clients (TVHTML5_SIMPLY_EMBEDDED_PLAYER & WEB_EMBEDDED_PLAYER)
+        for client in embeddedClients {
+            var ctx = client.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData)
+            ctx["thirdParty"] = ["embedUrl": "https://www.youtube.com/"]
+            let body: [String: Any] = [
+                "context": ctx,
+                "videoId": videoId,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            ]
+            if let json = try? await postJSON(
+                urlString: "\(YouTubeClientConfig.apiYouTube)player",
+                client: client,
+                origin: YouTubeClientConfig.originYouTube,
+                body: body,
+                useStreamSession: true,
+                allowAccountAuth: true
+            ), let parsed = extractStreamResolution(from: json, videoId: videoId, client: client, preferHLS: preferHLS) {
+                return parsed
+            }
+        }
+
+        // 5) Authenticated WEB /player fallback
         let webBody: [String: Any] = [
             "context": YouTubeClientConfig.web.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
             "videoId": videoId,
