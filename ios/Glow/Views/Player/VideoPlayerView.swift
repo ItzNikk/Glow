@@ -220,18 +220,44 @@ struct VideoPlayerView: View {
         let content = ZStack {
             Color.black
 
-            // Single kept-alive AVPlayerLayer surface
-            VideoSurfaceView(
-                player: player.player,
-                togglePiPTrigger: $togglePiP,
-                videoGravity: fillMode ? .resizeAspectFill : .resizeAspect,
-                autoPiPEnabled: store.settings.autoPiPEnabled && player.isPlaying,
-                onRestoreFromPiP: {
-                    player.isVideoSheetPresented = true
+            if player.isUsingWebFallback, let fallbackVideo = player.currentVideo {
+                WebFallbackPlayerView(videoId: fallbackVideo.id)
+                    .id(fallbackVideo.id)
+
+                // Keep a minimal minimize button in the top-left corner for exiting the web player smoothly.
+                Button {
+                    if isFullscreen {
+                        setOrientation(.portrait)
+                        withAnimation(.easeOut(duration: 0.2)) { isFullscreen = false }
+                    } else {
+                        player.isVideoSheetPresented = false
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.black.opacity(0.62), in: Circle())
                 }
-            )
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.top, 10)
+                .padding(.leading, 10)
+            } else {
+                // Single kept-alive AVPlayerLayer surface
+                VideoSurfaceView(
+                    player: player.player,
+                    togglePiPTrigger: $togglePiP,
+                    videoGravity: fillMode ? .resizeAspectFill : .resizeAspect,
+                    autoPiPEnabled: store.settings.autoPiPEnabled && player.isPlaying,
+                    onRestoreFromPiP: {
+                        player.isVideoSheetPresented = true
+                    }
+                )
+            }
 
             // Split gesture layer: single tap toggles controls, double tap seeks -10/+10, hold plays 2x
+            if !player.isUsingWebFallback {
             HStack(spacing: 0) {
                 Color.clear
                     .contentShape(Rectangle())
@@ -266,6 +292,7 @@ struct VideoPlayerView: View {
                         pressing: { handleHold2x(pressing: $0) },
                         perform: {}
                     )
+            }
             }
 
             // Hold-for-2x badge
@@ -312,11 +339,24 @@ struct VideoPlayerView: View {
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
+                    if player.canUseWebFallback {
+                        Button("Play in Web Player") {
+                            player.openWebFallback()
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Color.white, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
                 }
             }
 
             // Auto-hiding overlay controls
-            if isScreenLocked {
+            if player.isUsingWebFallback {
+                EmptyView()
+            } else if isScreenLocked {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture {

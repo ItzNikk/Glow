@@ -178,6 +178,39 @@ final class YouTubeAuthManager: ObservableObject {
         ]
     }
 
+    /// Returns ephemeral HTTPCookie objects for the non-persistent WKWebView fallback player
+    /// (respecting both Incognito Mode and the per-profile account toggle).
+    nonisolated static func sessionCookiesForWebFallback() -> [HTTPCookie] {
+        let snap = readSnapshot()
+        guard !snap.incognito, snap.enabled, !snap.cookies.isEmpty else { return [] }
+        var list: [HTTPCookie] = []
+        for (name, value) in snap.cookies {
+            let props: [HTTPCookiePropertyKey: Any] = [
+                .domain: ".youtube.com",
+                .path: "/",
+                .name: name,
+                .value: value,
+                .secure: "TRUE"
+            ]
+            if let cookie = HTTPCookie(properties: props) {
+                list.append(cookie)
+            }
+        }
+        for (name, value) in [("PREF", "f2=8000000"), ("SOCS", "CAI")] {
+            let props: [HTTPCookiePropertyKey: Any] = [
+                .domain: ".youtube.com",
+                .path: "/",
+                .name: name,
+                .value: value,
+                .secure: "TRUE"
+            ]
+            if let cookie = HTTPCookie(properties: props) {
+                list.append(cookie)
+            }
+        }
+        return list
+    }
+
     // MARK: - Sign In / Sign Out
 
     /// Extracts only allowlisted YouTube auth cookies, stores them in iOS Keychain,

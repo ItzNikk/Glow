@@ -34,6 +34,8 @@ final class GlowPlayerManager: ObservableObject {
     @Published var isPlaying: Bool = false
     @Published var isLoading: Bool = false
     @Published var errorMessage: String?
+    @Published var isUsingWebFallback: Bool = false
+    @Published var canUseWebFallback: Bool = false
 
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
@@ -269,6 +271,8 @@ final class GlowPlayerManager: ObservableObject {
         // Pause main video/music playback cleanly while watching Shorts.
         player.pause()
         isPlaying = false
+        isUsingWebFallback = false
+        canUseWebFallback = false
         isVideoSheetPresented = false
         isMusicSheetPresented = false
         pendingShortQueue = ordered
@@ -325,6 +329,8 @@ final class GlowPlayerManager: ObservableObject {
         currentResolution = nil
         selectedQuality = nil
         errorMessage = nil
+        isUsingWebFallback = false
+        canUseWebFallback = false
         isLoading = true
         currentTime = 0
         duration = Double(video.durationSeconds)
@@ -441,9 +447,47 @@ final class GlowPlayerManager: ObservableObject {
             }
         } catch {
             guard currentLoadToken == token else { return }
+            let nsErr = error as NSError
+            let lower = error.localizedDescription.lowercased()
+            let isAgeOrBlocked = nsErr.code == -4
+                || lower.contains("age-restricted")
+                || lower.contains("inappropriate")
+                || lower.contains("blocked direct playback")
+            if isAgeOrBlocked {
+                canUseWebFallback = true
+                // Automatically use the ephemeral in-app web player if the active profile is signed in.
+                if YouTubeAuthManager.authHeaders(forOrigin: YouTubeClientConfig.originYouTube) != nil {
+                    player.pause()
+                    player.replaceCurrentItem(with: nil)
+                    isUsingWebFallback = true
+                    errorMessage = nil
+                    isLoading = false
+                    isPlaying = true
+                    if let next = await nextTask, currentLoadToken == token {
+                        relatedVideos = next.related
+                        chapters = next.chapters
+                        commentsToken = next.commentsToken
+                    }
+                    let sb = await sbTask
+                    if currentLoadToken == token {
+                        sponsorSegments = sb
+                    }
+                    return
+                }
+            }
             errorMessage = error.localizedDescription
             isLoading = false
         }
+    }
+
+    func openWebFallback() {
+        guard currentVideo != nil else { return }
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        errorMessage = nil
+        isLoading = false
+        isUsingWebFallback = true
+        isPlaying = true
     }
 
     private func fetchSponsorSegmentsIfEnabled(videoId: String, enabled: Bool) async -> [SponsorBlockSegment] {
@@ -933,6 +977,8 @@ final class GlowPlayerManager: ObservableObject {
         player.replaceCurrentItem(with: nil)
         currentVideo = nil
         isPlaying = false
+        isUsingWebFallback = false
+        canUseWebFallback = false
         isVideoSheetPresented = false
         isMusicSheetPresented = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
