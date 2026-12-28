@@ -101,6 +101,18 @@ struct SearchView: View {
         .onChange(of: query) { _, newValue in
             handleQueryChange(newValue)
         }
+        .onChange(of: store.isIncognito) { _, _ in
+            suggestionTask?.cancel()
+            loadMoreTask?.cancel()
+            isLoadingMore = false
+            suggestions = []
+            if submittedQuery.isEmpty {
+                searchTask?.cancel()
+                activeSearchID = UUID()
+                isLoading = false
+                errorMessage = nil
+            }
+        }
     }
 
     // MARK: - Inline Search Header & Filter Bar
@@ -717,33 +729,55 @@ struct SearchView: View {
         isLoadingMore = false
         continuationToken = nil
 
-        store.addRecentSearch(trimmed)
-        if !store.isIncognito {
-            neuro.recordSearch(query: trimmed)
-        }
-
         let activeFilter = filter
+        let recordForNormalMode = !store.isIncognito
         searchTask = Task {
+            defer {
+                if activeSearchID == searchID {
+                    isLoading = false
+                }
+            }
+            // Save search history asynchronously after starting so @Published list updates never interrupt submit.
+            store.addRecentSearch(trimmed)
+            if recordForNormalMode {
+                neuro.recordSearch(query: trimmed)
+            }
+
             do {
-                let page = try await InnerTubeService.shared.fetchSearchPage(
-                    query: trimmed,
-                    filter: activeFilter,
-                    continuation: nil
-                )
+                let page: (bundle: SearchResultsBundle, continuation: String?)
+                do {
+                    page = try await InnerTubeService.shared.fetchSearchPage(
+                        query: trimmed,
+                        filter: activeFilter,
+                        continuation: nil
+                    )
+                } catch let netErr as URLError where !Task.isCancelled && (
+                    netErr.code == .timedOut ||
+                    netErr.code == .networkConnectionLost ||
+                    netErr.code == .cancelled
+                ) {
+                    // Single silent retry for transient cellular / view-transition interruptions.
+                    try await Task.sleep(nanoseconds: 180_000_000)
+                    guard !Task.isCancelled, activeSearchID == searchID else { return }
+                    page = try await InnerTubeService.shared.fetchSearchPage(
+                        query: trimmed,
+                        filter: activeFilter,
+                        continuation: nil
+                    )
+                }
+
                 guard !Task.isCancelled,
                       activeSearchID == searchID,
                       submittedQuery == trimmed,
                       filter == activeFilter else { return }
                 results = page.bundle
                 continuationToken = page.continuation
-                isLoading = false
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled, activeSearchID == searchID else { return }
-                if (error as NSError).code == NSURLErrorCancelled { return }
+                guard activeSearchID == searchID else { return }
+                if (error as NSError).code == NSURLErrorCancelled && Task.isCancelled { return }
                 errorMessage = error.localizedDescription
-                isLoading = false
             }
         }
     }

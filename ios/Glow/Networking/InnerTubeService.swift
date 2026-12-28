@@ -120,6 +120,10 @@ actor InnerTubeService {
         if let vd = visitorData, !vd.isEmpty {
             request.setValue(vd, forHTTPHeaderField: "X-Goog-Visitor-Id")
         }
+        if origin == YouTubeClientConfig.originYouTube {
+            // Explicitly signal Restricted Mode OFF on unauthenticated YouTube requests.
+            request.setValue("PREF=f2=8000000", forHTTPHeaderField: "Cookie")
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let activeSession = useStreamSession ? streamSession : session
@@ -462,7 +466,9 @@ actor InnerTubeService {
 
         var body: [String: Any] = [
             "context": YouTubeClientConfig.web.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
-            "query": query
+            "query": query,
+            "contentCheckOk": true,
+            "racyCheckOk": true
         ]
         switch filter {
         case .videos:
@@ -519,6 +525,36 @@ actor InnerTubeService {
                 throw CancellationError()
             } catch {
                 // Keep the primary `.all` bundle if the fallback video search fails.
+            }
+        }
+
+        // If WEB search returned completely empty (e.g. sensitive/explicit query filtered on web),
+        // retry once with the Android mobile client using Restricted Mode off.
+        if bundle.videos.isEmpty && bundle.shorts.isEmpty && bundle.channels.isEmpty && bundle.playlists.isEmpty {
+            var mobileBody: [String: Any] = [
+                "context": YouTubeClientConfig.androidMobile.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
+                "query": query,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            ]
+            if let params = body["params"] {
+                mobileBody["params"] = params
+            }
+            if let mobileJSON = try? await postJSON(
+                urlString: "\(YouTubeClientConfig.apiYouTube)search",
+                client: .androidMobile,
+                origin: YouTubeClientConfig.originYouTube,
+                body: mobileBody
+            ) {
+                let parsed = InnerTubeParsers.parseSearchBundle(from: mobileJSON, isMusic: filter == .music)
+                if !parsed.videos.isEmpty || !parsed.shorts.isEmpty || !parsed.channels.isEmpty || !parsed.playlists.isEmpty {
+                    bundle = filter == .shorts
+                        ? SearchResultsBundle(videos: [], channels: [], playlists: [], shorts: Self.normalizeShortsSearchItems(from: parsed))
+                        : parsed
+                    if nextContinuation == nil {
+                        nextContinuation = InnerTubeParsers.parseFeedContinuationToken(from: mobileJSON)
+                    }
+                }
             }
         }
 
