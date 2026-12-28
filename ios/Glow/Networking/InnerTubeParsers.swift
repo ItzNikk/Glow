@@ -107,6 +107,7 @@ enum InnerTubeParsers {
         let keys: Set<String> = [
             "videoRenderer",
             "compactVideoRenderer",
+            "gridVideoRenderer",
             "videoWithContextRenderer",
             "lockupViewModel",
             "channelRenderer",
@@ -127,7 +128,7 @@ enum InnerTubeParsers {
 
         for (key, obj) in collectObjects(in: json, matching: keys, limit: 450) {
             switch key {
-            case "videoRenderer", "compactVideoRenderer":
+            case "videoRenderer", "compactVideoRenderer", "gridVideoRenderer":
                 if let item = parseVideoRenderer(obj), seenVideoIds.insert(item.id).inserted {
                     videos.append(item)
                 }

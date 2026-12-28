@@ -50,7 +50,10 @@ struct SearchView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    if !suggestions.isEmpty && submittedQuery.isEmpty && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let showSuggestions = !suggestions.isEmpty && !trimmedQuery.isEmpty && (submittedQuery.isEmpty || (isFieldFocused && trimmedQuery != submittedQuery))
+
+                    if showSuggestions {
                         suggestionsList
                     } else if isLoading {
                         ProgressView("Searching…")
@@ -68,7 +71,7 @@ struct SearchView: View {
                             .glowGlassProminentButtonStyle()
                         }
                         .padding(.top, 24)
-                    } else if submittedQuery.isEmpty {
+                    } else if trimmedQuery.isEmpty || (submittedQuery.isEmpty && results.videos.isEmpty && results.shorts.isEmpty && results.channels.isEmpty && results.playlists.isEmpty) {
                         recentSearchesSection
                     } else {
                         resultsList
@@ -216,26 +219,36 @@ struct SearchView: View {
     private var suggestionsList: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(suggestions, id: \.self) { text in
-                Button {
-                    query = text
-                    runSearch(text)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(.secondary)
-                        Text(text)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Spacer()
-                        Image(systemName: "arrow.up.left")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
+                HStack(spacing: 0) {
+                    Button {
+                        runSearch(text)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundStyle(.secondary)
+                            Text(text)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                        }
+                        .padding(.leading)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal)
-                    .padding(.vertical, 12)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+
+                    Button {
+                        fillQueryForEditing(text)
+                    } label: {
+                        Image(systemName: "arrow.up.left")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 42)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Edit \(text)")
                 }
-                .buttonStyle(.plain)
                 Divider().padding(.leading, 44)
             }
         }
@@ -274,7 +287,6 @@ struct SearchView: View {
                 ForEach(savedSearches, id: \.self) { item in
                     HStack(spacing: 0) {
                         Button {
-                            query = item
                             runSearch(item)
                         } label: {
                             HStack(spacing: 12) {
@@ -293,12 +305,24 @@ struct SearchView: View {
                         .buttonStyle(.plain)
 
                         Button {
+                            fillQueryForEditing(item)
+                        } label: {
+                            Image(systemName: "arrow.up.left")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 38, height: 42)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Edit \(item)")
+
+                        Button {
                             deleteSavedSearch(item)
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
-                                .frame(width: 44, height: 42)
+                                .frame(width: 38, height: 42)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -624,6 +648,12 @@ struct SearchView: View {
 
     // MARK: - Actions & Search Lifecycle
 
+    private func fillQueryForEditing(_ text: String) {
+        suggestionTask?.cancel()
+        query = text
+        isFieldFocused = true
+    }
+
     private func handleQueryChange(_ newValue: String) {
         let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
         suggestionTask?.cancel()
@@ -644,29 +674,28 @@ struct SearchView: View {
 
         // Ignore programmatic updates caused by tapping a suggestion/recent row or trailing whitespace.
         if trimmed == submittedQuery {
+            suggestions = []
             return
         }
 
-        // User is editing the query after a search: immediately unlock UI and debounce suggestions.
-        searchTask?.cancel()
-        loadMoreTask?.cancel()
-        activeSearchID = UUID()
-        isLoading = false
-        isLoadingMore = false
+        // Keep existing results & filter bar mounted while editing so the header never jumps
+        // or interrupts the TextField editing session mid-keystroke.
+        if isLoading {
+            searchTask?.cancel()
+            activeSearchID = UUID()
+            isLoading = false
+        }
         errorMessage = nil
-        submittedQuery = ""
-        continuationToken = nil
+        suggestions = []
 
         let requested = trimmed
         suggestionTask = Task {
-            try? await Task.sleep(nanoseconds: 260_000_000)
+            try? await Task.sleep(nanoseconds: 220_000_000)
             guard !Task.isCancelled,
-                  query.trimmingCharacters(in: .whitespacesAndNewlines) == requested,
-                  submittedQuery.isEmpty else { return }
+                  query.trimmingCharacters(in: .whitespacesAndNewlines) == requested else { return }
             let fetched = await InnerTubeService.shared.searchSuggestions(query: requested)
             guard !Task.isCancelled,
-                  query.trimmingCharacters(in: .whitespacesAndNewlines) == requested,
-                  submittedQuery.isEmpty else { return }
+                  query.trimmingCharacters(in: .whitespacesAndNewlines) == requested else { return }
             if suggestions != fetched {
                 suggestions = fetched
             }
@@ -723,6 +752,9 @@ struct SearchView: View {
         let searchID = UUID()
         activeSearchID = searchID
         submittedQuery = trimmed
+        if query != trimmed {
+            query = trimmed
+        }
         suggestions = []
         errorMessage = nil
         isLoading = true

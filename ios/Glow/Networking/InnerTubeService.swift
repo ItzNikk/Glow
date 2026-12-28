@@ -120,9 +120,9 @@ actor InnerTubeService {
         if let vd = visitorData, !vd.isEmpty {
             request.setValue(vd, forHTTPHeaderField: "X-Goog-Visitor-Id")
         }
-        if origin == YouTubeClientConfig.originYouTube {
-            // Explicitly signal Restricted Mode OFF on unauthenticated YouTube requests.
-            request.setValue("PREF=f2=8000000", forHTTPHeaderField: "Cookie")
+        if origin == YouTubeClientConfig.originYouTube && (client.clientName == "WEB" || client.clientName == "WEB_REMIX") {
+            // Explicitly signal Restricted Mode OFF and consent accepted on unauthenticated web requests.
+            request.setValue("PREF=f2=8000000; SOCS=CAI", forHTTPHeaderField: "Cookie")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -466,9 +466,7 @@ actor InnerTubeService {
 
         var body: [String: Any] = [
             "context": YouTubeClientConfig.web.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
-            "query": query,
-            "contentCheckOk": true,
-            "racyCheckOk": true
+            "query": query
         ]
         switch filter {
         case .videos:
@@ -483,14 +481,24 @@ actor InnerTubeService {
             break
         }
 
-        let json = try await postJSON(
-            urlString: "\(YouTubeClientConfig.apiYouTube)search",
-            client: .web,
-            origin: YouTubeClientConfig.originYouTube,
-            body: body
-        )
-        var bundle = InnerTubeParsers.parseSearchBundle(from: json, isMusic: filter == .music)
-        var nextContinuation = InnerTubeParsers.parseFeedContinuationToken(from: json)
+        var bundle = SearchResultsBundle(videos: [], channels: [], playlists: [], shorts: [])
+        var nextContinuation: String?
+        var primaryError: Error?
+
+        do {
+            let json = try await postJSON(
+                urlString: "\(YouTubeClientConfig.apiYouTube)search",
+                client: .web,
+                origin: YouTubeClientConfig.originYouTube,
+                body: body
+            )
+            bundle = InnerTubeParsers.parseSearchBundle(from: json, isMusic: filter == .music)
+            nextContinuation = InnerTubeParsers.parseFeedContinuationToken(from: json)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            primaryError = error
+        }
 
         if filter == .shorts {
             let normalizedShorts = Self.normalizeShortsSearchItems(from: bundle)
@@ -508,7 +516,7 @@ actor InnerTubeService {
                     // Keep the empty Shorts result rather than discarding the completed request.
                 }
             }
-        } else if filter == .all && bundle.videos.count < 4 {
+        } else if filter == .all && bundle.videos.count < 4 && primaryError == nil {
             do {
                 let fallbackPage = try await fetchSearchPage(query: query, filter: .videos, continuation: nil)
                 var seenVideoIDs = Set(bundle.videos.map(\.id))
@@ -528,41 +536,109 @@ actor InnerTubeService {
             }
         }
 
-        // If WEB search returned completely empty (e.g. sensitive query filtered on web),
+        // If WEB search failed or returned empty (e.g. sensitive/explicit query filtered on web),
         // retry with Android/iOS mobile clients (which return `videoWithContextRenderer` nodes).
         if bundle.videos.isEmpty && bundle.shorts.isEmpty && bundle.channels.isEmpty && bundle.playlists.isEmpty {
             let fallbackClients: [YouTubeClientConfig] = [.androidMobile, .iOS]
             for fallbackClient in fallbackClients {
-                var mobileBody: [String: Any] = [
-                    "context": fallbackClient.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
-                    "query": query,
-                    "contentCheckOk": true,
-                    "racyCheckOk": true
-                ]
-                if filter == .channels || filter == .playlists || filter == .shorts, let params = body["params"] {
-                    mobileBody["params"] = params
-                }
-                if let mobileJSON = try? await postJSON(
-                    urlString: "\(YouTubeClientConfig.apiYouTube)search",
-                    client: fallbackClient,
-                    origin: YouTubeClientConfig.originYouTube,
-                    body: mobileBody
-                ) {
-                    let parsed = InnerTubeParsers.parseSearchBundle(from: mobileJSON, isMusic: filter == .music)
-                    if !parsed.videos.isEmpty || !parsed.shorts.isEmpty || !parsed.channels.isEmpty || !parsed.playlists.isEmpty {
-                        bundle = filter == .shorts
-                            ? SearchResultsBundle(videos: [], channels: [], playlists: [], shorts: Self.normalizeShortsSearchItems(from: parsed))
-                            : parsed
-                        if nextContinuation == nil {
-                            nextContinuation = InnerTubeParsers.parseFeedContinuationToken(from: mobileJSON)
-                        }
-                        break
+                let paramAttempts: [Any?] = (filter == .channels || filter == .playlists || filter == .shorts)
+                    ? [body["params"], nil]
+                    : [nil]
+                var found = false
+                for attemptParams in paramAttempts {
+                    var mobileBody: [String: Any] = [
+                        "context": fallbackClient.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
+                        "query": query
+                    ]
+                    if let attemptParams {
+                        mobileBody["params"] = attemptParams
                     }
+                    if let mobileJSON = try? await postJSON(
+                        urlString: "\(YouTubeClientConfig.apiYouTube)search",
+                        client: fallbackClient,
+                        origin: YouTubeClientConfig.originYouTube,
+                        body: mobileBody
+                    ) {
+                        let parsed = InnerTubeParsers.parseSearchBundle(from: mobileJSON, isMusic: filter == .music)
+                        if !parsed.videos.isEmpty || !parsed.shorts.isEmpty || !parsed.channels.isEmpty || !parsed.playlists.isEmpty {
+                            bundle = filter == .shorts
+                                ? SearchResultsBundle(videos: [], channels: [], playlists: [], shorts: Self.normalizeShortsSearchItems(from: parsed))
+                                : parsed
+                            if nextContinuation == nil {
+                                nextContinuation = InnerTubeParsers.parseFeedContinuationToken(from: mobileJSON)
+                            }
+                            found = true
+                            break
+                        }
+                    }
+                }
+                if found { break }
+            }
+        }
+
+        // Last-resort HTML `ytInitialData` fallback when all InnerTube API search calls return empty.
+        if bundle.videos.isEmpty && bundle.shorts.isEmpty && bundle.channels.isEmpty && bundle.playlists.isEmpty {
+            if let htmlBundle = await fetchSearchPageFromHTML(query: query, filter: filter) {
+                bundle = htmlBundle.bundle
+                if nextContinuation == nil {
+                    nextContinuation = htmlBundle.continuation
                 }
             }
         }
 
+        if bundle.videos.isEmpty && bundle.shorts.isEmpty && bundle.channels.isEmpty && bundle.playlists.isEmpty,
+           let primaryError {
+            throw primaryError
+        }
+
         return (bundle, nextContinuation)
+    }
+
+    private func fetchSearchPageFromHTML(query: String, filter: SearchFilter) async -> (bundle: SearchResultsBundle, continuation: String?)? {
+        guard var comps = URLComponents(string: "https://www.youtube.com/results") else { return nil }
+        var items = [URLQueryItem(name: "search_query", value: query)]
+        switch filter {
+        case .videos: items.append(URLQueryItem(name: "sp", value: "EgIQAQ=="))
+        case .shorts: items.append(URLQueryItem(name: "sp", value: "EgIYAQ=="))
+        case .channels: items.append(URLQueryItem(name: "sp", value: "EgIQAg=="))
+        case .playlists: items.append(URLQueryItem(name: "sp", value: "EgIQAw=="))
+        case .all, .music: break
+        }
+        comps.queryItems = items
+        guard let url = comps.url else { return nil }
+
+        var request = URLRequest(url: url)
+        request.setValue(YouTubeClientConfig.webUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("\(localeHL),\(localeHL)-\(localeGL);q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        request.setValue("PREF=f2=8000000; SOCS=CAI", forHTTPHeaderField: "Cookie")
+
+        guard let (data, resp) = try? await session.data(for: request),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let html = String(data: data, encoding: .utf8),
+              let marker = html.range(of: "var ytInitialData = ") else {
+            return nil
+        }
+        let remainder = html[marker.upperBound...]
+        guard let endRange = remainder.range(of: ";</script>") else { return nil }
+        let jsonString = String(remainder[..<endRange.lowerBound])
+        guard let jsonData = jsonString.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            return nil
+        }
+        var parsed = InnerTubeParsers.parseSearchBundle(from: json, isMusic: filter == .music)
+        if filter == .shorts {
+            parsed = SearchResultsBundle(
+                videos: [],
+                channels: [],
+                playlists: [],
+                shorts: Self.normalizeShortsSearchItems(from: parsed)
+            )
+        }
+        guard !parsed.videos.isEmpty || !parsed.shorts.isEmpty || !parsed.channels.isEmpty || !parsed.playlists.isEmpty else {
+            return nil
+        }
+        return (parsed, InnerTubeParsers.parseFeedContinuationToken(from: json))
     }
 
     private static func normalizeShortsSearchItems(from bundle: SearchResultsBundle) -> [VideoItem] {
