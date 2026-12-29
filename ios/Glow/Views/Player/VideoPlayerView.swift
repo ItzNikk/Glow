@@ -572,8 +572,8 @@ struct VideoPlayerView: View {
                         }
                         .buttonStyle(.plain)
 
-                        if !player.isAtLiveEdge && player.seekableEnd > player.currentTime {
-                            Text("-\(GlowFormat.duration(max(0, player.seekableEnd - player.currentTime)))")
+                        if isScrubbing || !player.isAtLiveEdge {
+                            Text("-\(GlowFormat.duration(max(0, player.seekableEnd - (isScrubbing ? scrubValue : player.currentTime))))")
                                 .font(.caption.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.white.opacity(0.9))
                         }
@@ -671,21 +671,36 @@ struct VideoPlayerView: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        isScrubbing = true
-                        hideControlsTask?.cancel()
+                        if !isScrubbing {
+                            isScrubbing = true
+                            controlsVisible = true
+                            hideControlsTask?.cancel()
+                        }
                         let frac = max(0, min(1, value.location.x / width))
                         scrubValue = startBound + (frac * total)
                     }
                     .onEnded { value in
                         let frac = max(0, min(1, value.location.x / width))
                         let target = startBound + (frac * total)
-                        player.seek(to: target)
+                        if isLiveDVR && frac >= 0.995 {
+                            player.seekToLiveEdge()
+                        } else {
+                            player.seek(to: target)
+                        }
                         isScrubbing = false
                         scheduleAutoHide()
                     }
             )
         }
-        .frame(height: 18)
+        .frame(height: 28)
+        .allowsHitTesting(!isScreenLocked && (!player.isLiveStream || isLiveDVR))
+        .accessibilityElement()
+        .accessibilityLabel(isLiveDVR ? "Live replay" : "Playback position")
+        .accessibilityValue(isLiveDVR ? "\(GlowFormat.duration(max(0, player.seekableEnd - rawCurrent))) behind live" : GlowFormat.duration(rawCurrent))
+        .accessibilityAdjustableAction { direction in
+            guard !isScreenLocked else { return }
+            player.seek(to: rawCurrent + (direction == .increment ? 10 : -10))
+        }
     }
 
     // MARK: - Below-Video Sections (YouTube order)
@@ -1959,7 +1974,8 @@ private struct VideoSettingsSheet: View {
 
     private var qualityValueText: String {
         if player.activeQualityCap == .auto {
-            if let h = player.selectedQuality?.height, h > 0 {
+            if let size = player.player.currentItem?.presentationSize, size.width > 0, size.height > 0 {
+                let h = Int(min(size.width, size.height))
                 return "Auto (\(h)p)"
             }
             return "Auto"

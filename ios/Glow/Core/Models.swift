@@ -534,18 +534,7 @@ enum VideoQualityCap: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    var peakBitRate: Double {
-        switch self {
-        case .auto: return 0
-        case .q2160p: return 32_000_000
-        case .q1440p: return 18_000_000
-        case .q1080p: return 10_000_000
-        case .q720p: return 5_000_000
-        case .q480p: return 2_000_000
-        case .q360p: return 1_000_000
-        case .audioOnly: return 192_000
-        }
-    }
+    var peakBitRate: Double { self == .audioOnly ? 192_000 : 0 }
 }
 
 enum ResumePlaybackMode: String, Codable, CaseIterable, Identifiable {

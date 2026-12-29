@@ -338,6 +338,9 @@ final class ShortsFeedController: ObservableObject {
                     }
                 }
 
+                let preference = LocalStore.shared.settings.preferredQuality
+                let cap: VideoQualityCap = preference == .audioOnly ? .auto : preference
+                if self.activeQualityCap != cap { self.activeQualityCap = cap }
                 let videoOnlyOptions = res.videoOptions.filter { !$0.isAudioOnly }
                 self.candidateQueue = videoOnlyOptions
                 self.candidateIndex = 0
@@ -594,6 +597,7 @@ struct ShortsView: View {
     @EnvironmentObject private var neuro: GlowNeuroEngine
     @Environment(\.scenePhase) private var scenePhase
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var dragOffset: CGFloat = 0
 
     private var windowSafeInsets: UIEdgeInsets {
@@ -824,7 +828,8 @@ struct ShortsView: View {
                         }
                     }
                 )
-                .offset(y: CGFloat(idx - current) * pageSize.height + dragOffset)
+                .offset(y: CGFloat(idx - current) * pageSize.height + (reduceMotion ? 0 : dragOffset))
+                .animation(reduceMotion || dragOffset != 0 ? nil : .snappy(duration: 0.25), value: dragOffset)
             }
         }
         .frame(width: pageSize.width, height: pageSize.height)
@@ -833,17 +838,21 @@ struct ShortsView: View {
         .gesture(
             DragGesture(minimumDistance: 16)
                 .updating($dragOffset) { value, state, _ in
-                    state = value.translation.height
+                    let dy = value.translation.height
+                    guard abs(dy) > abs(value.translation.width) else { return }
+                    let atBoundary = (current == 0 && dy > 0) || (current == controller.shorts.count - 1 && dy < 0)
+                    state = min(pageSize.height, max(-pageSize.height, dy)) * (atBoundary ? 0.18 : 1)
                 }
                 .onEnded { value in
                     let distance = value.predictedEndTranslation.height
+                    guard abs(distance) > abs(value.predictedEndTranslation.width) else { return }
                     var target = current
                     if distance < -pageSize.height * 0.25 { target += 1 }
                     if distance > pageSize.height * 0.25 { target -= 1 }
                     guard target != current, controller.shorts.indices.contains(target) else { return }
                     let targetID = controller.shorts[target].id
                     GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
                         controller.selectShort(id: targetID, mainPlayer: player, store: store, neuro: neuro)
                     }
                 }

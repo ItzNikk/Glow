@@ -93,6 +93,7 @@ final class GlowPlayerManager: ObservableObject {
 
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var windowObservation: NSKeyValueObservation?
     private var statusObservation: NSKeyValueObservation?
     private var skippedSegmentIDs: Set<String> = []
     private var commentsToken: String?
@@ -454,7 +455,7 @@ final class GlowPlayerManager: ObservableObject {
             activeQualityCap = preferredCap
             if audioOnly || preferredCap == .audioOnly {
                 picked = resolution.audioOptions.first ?? resolution.videoOptions.first
-            } else if preferredCap != .auto, let hls = resolution.videoOptions.first(where: { $0.isHLS }), settings.preferHLS {
+            } else if let hls = resolution.videoOptions.first(where: { $0.isHLS }), settings.preferHLS || isLiveStream {
                 picked = hls
             } else if preferredCap != .auto,
                       let matchedMP4 = resolution.videoOptions.first(where: { !$0.isHLS && $0.height <= preferredCap.maxHeight }) {
@@ -470,7 +471,7 @@ final class GlowPlayerManager: ObservableObject {
             }
 
             selectedQuality = option
-            let resume = resolveResumeBehavior(for: video.id, isLive: resolution.isLive, startFromBeginning: startFromBeginning)
+            let resume = resolveResumeBehavior(for: video.id, isLive: isLiveStream, startFromBeginning: startFromBeginning)
             startAsset(url: streamURL, userAgent: option.userAgent, resumeSeconds: resume, qualityCap: preferredCap, token: token)
             isLoading = false
             updateNowPlaying(video: updatedVideo)
@@ -576,13 +577,13 @@ final class GlowPlayerManager: ObservableObject {
 
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.player.currentItem === observedItem else { return }
                 if observedItem.status == .readyToPlay {
                     let secs = observedItem.duration.seconds
                     if secs.isFinite && secs > 0 {
                         self.duration = secs
                     }
-                    if resumeSeconds > 5 && resumeSeconds < self.duration - 5 {
+                    if !self.isLiveStream && resumeSeconds > 5 && resumeSeconds < self.duration - 5 {
                         self.seek(to: resumeSeconds)
                     }
                     self.player.play()
@@ -617,6 +618,12 @@ final class GlowPlayerManager: ObservableObject {
         try? session.setActive(true)
 
         player.replaceCurrentItem(with: item)
+        windowObservation = item.observe(\.seekableTimeRanges, options: [.initial, .new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item, self.isLiveStream else { return }
+                self.updateLiveWindow(item)
+            }
+        }
         player.play()
         player.rate = Float(playbackSpeed)
         isPlaying = true
@@ -934,17 +941,37 @@ final class GlowPlayerManager: ObservableObject {
         updateNowPlayingPlaybackState()
     }
 
+    private func updateLiveWindow(_ item: AVPlayerItem) {
+        guard let range = item.seekableTimeRanges.last?.timeRangeValue,
+              range.start.seconds.isFinite, range.end.seconds.isFinite, range.duration.seconds > 1 else {
+            if seekableStart != 0 { seekableStart = 0 }
+            if seekableEnd != 0 { seekableEnd = 0 }
+            if !isAtLiveEdge { isAtLiveEdge = true }
+            return
+        }
+        if seekableStart != range.start.seconds { seekableStart = range.start.seconds }
+        if seekableEnd != range.end.seconds { seekableEnd = range.end.seconds }
+        if duration != range.duration.seconds { duration = range.duration.seconds }
+        let atEdge = seekableEnd - currentTime <= 5
+        if isAtLiveEdge != atEdge { isAtLiveEdge = atEdge }
+    }
+
     func seek(to seconds: Double) {
+        guard seconds.isFinite else { return }
         crossfade.cancel()
         let clamped: Double
-        if isLiveStream && seekableEnd > seekableStart {
-            clamped = max(seekableStart, min(seekableEnd, seconds))
-            isAtLiveEdge = (seekableEnd - clamped) <= 12.0
+        if isLiveStream {
+            guard let item = player.currentItem else { return }
+            updateLiveWindow(item)
+            guard seekableEnd > seekableStart else { return }
+            clamped = max(seekableStart, min(seekableEnd - 0.5, seconds))
+            isAtLiveEdge = seekableEnd - clamped <= 5
         } else {
             clamped = max(0, duration > 0 ? min(duration, seconds) : seconds)
         }
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        let tolerance = isLiveStream ? CMTime(seconds: 0.5, preferredTimescale: 600) : CMTime.zero
+        player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance)
         currentTime = clamped
         updateNowPlayingPlaybackState()
     }
@@ -1164,23 +1191,12 @@ final class GlowPlayerManager: ObservableObject {
                 guard let self, self.player === observed else { return }
                 let secs = time.seconds
                 guard secs.isFinite else { return }
-                self.currentTime = secs
-
-                // Update live DVR seekable window so users can scrub freely inside live streams.
-                if let item = self.player.currentItem,
-                   let rangeValue = item.seekableTimeRanges.last?.timeRangeValue {
-                    let rStart = rangeValue.start.seconds
-                    let rDur = rangeValue.duration.seconds
-                    if rStart.isFinite && rDur.isFinite && rDur > 1 {
-                        let rEnd = rStart + rDur
-                        if self.isLiveStream || !item.duration.seconds.isFinite {
-                            self.isLiveStream = true
-                            self.seekableStart = rStart
-                            self.seekableEnd = rEnd
-                            self.duration = rDur
-                            self.isAtLiveEdge = (rEnd - secs) <= 15.0
-                        }
+                if self.currentTime != secs { self.currentTime = secs }
+                if let item = self.player.currentItem {
+                    if !self.isLiveStream && item.status == .readyToPlay && item.duration.isIndefinite {
+                        self.isLiveStream = true
                     }
+                    if self.isLiveStream { self.updateLiveWindow(item) }
                 }
 
                 if let next = self.nextForCrossfade, let length = self.player.currentItem?.duration.seconds,

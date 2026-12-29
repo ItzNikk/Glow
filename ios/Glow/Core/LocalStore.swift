@@ -629,9 +629,12 @@ final class LocalStore: ObservableObject {
     }
 
     func createPlaylist(name: String, initialVideo: VideoItem? = nil) {
+        createPlaylist(name: name, items: initialVideo.map { [$0] } ?? [])
+    }
+
+    func createPlaylist(name: String, items: [VideoItem]) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let items = initialVideo.map { [$0] } ?? []
         playlists.insert(UserPlaylist(name: trimmed, items: items), at: 0)
         rebuildWatchLaterIndex()
         save()

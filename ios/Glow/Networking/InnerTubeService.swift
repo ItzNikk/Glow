@@ -1119,7 +1119,7 @@ actor InnerTubeService {
         let channelId = (details?["channelId"] as? String) ?? ""
         let lengthSec = Int((details?["lengthSeconds"] as? String) ?? "0") ?? 0
         let viewCount = Int64((details?["viewCount"] as? String) ?? "0") ?? 0
-        let isLive = (details?["isLiveContent"] as? Bool) ?? false
+        let isLive = (details?["isLive"] as? Bool) ?? (lengthSec == 0 && details?["isLiveContent"] as? Bool == true)
         let desc = (details?["shortDescription"] as? String) ?? ""
         let thumb = InnerTubeParsers.bestThumbnail(from: details?["thumbnail"], fallbackVideoId: videoId)
 
@@ -1280,7 +1280,7 @@ actor InnerTubeService {
                 let channelId = (details?["channelId"] as? String) ?? ""
                 let lengthSec = Int((details?["lengthSeconds"] as? String) ?? "0") ?? 0
                 let viewCount = Int64((details?["viewCount"] as? String) ?? "0") ?? 0
-                let isLive = (details?["isLiveContent"] as? Bool) ?? false
+                let isLive = (details?["isLive"] as? Bool) ?? (lengthSec == 0 && details?["isLiveContent"] as? Bool == true)
                 let desc = (details?["shortDescription"] as? String) ?? ""
                 let thumb = InnerTubeParsers.bestThumbnail(from: details?["thumbnail"], fallbackVideoId: videoId)
 

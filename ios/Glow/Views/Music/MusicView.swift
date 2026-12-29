@@ -9,6 +9,8 @@ struct MusicView: View {
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
     @State private var showNewPlaylistAlert = false
+    @State private var showMixBuilder = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var newPlaylistName = ""
     @State private var navigateToMusicSearchQuery: String? = nil
 
@@ -148,6 +150,14 @@ struct MusicView: View {
             LazyVStack(alignment: .leading, spacing: 22) {
                 smartPlayBanner
 
+                Button {
+                    showMixBuilder = true
+                } label: {
+                    Label("Create a playlist with AI", systemImage: "sparkles")
+                }
+                .buttonStyle(.bordered)
+                .padding(.horizontal)
+
                 moodChipBar
 
                 if !savedMusicSearches.isEmpty && selectedMood == "All" {
@@ -182,11 +192,13 @@ struct MusicView: View {
             }
             .padding(.top, 8)
             .padding(.bottom, 108)
-            .animation(.easeOut(duration: 0.18), value: isLoading)
-            .animation(.easeOut(duration: 0.18), value: selectedMood)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: selectedMood)
         }
         .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         .navigationTitle("Music")
+        .sheet(isPresented: $showMixBuilder) {
+            MusicMixBuilder()
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 NavigationLink {
