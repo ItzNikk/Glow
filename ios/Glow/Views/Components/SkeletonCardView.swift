@@ -2,7 +2,11 @@ import SwiftUI
 
 struct SkeletonCardView: View {
     var edgeToEdge: Bool = true
-    @State private var dimmed: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var phase
+    @State private var visible = false
+    private var pulsing: Bool { visible && !reduceMotion && phase == .active }
+    @State private var dimmed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -27,13 +31,12 @@ struct SkeletonCardView: View {
             }
             .padding(.horizontal, edgeToEdge ? 14 : 0)
         }
-        .onAppear {
-            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                dimmed = true
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
+        .onChange(of: pulsing) { _, active in
+            withAnimation(active ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : nil) {
+                dimmed = active
             }
-        }
-        .onDisappear {
-            dimmed = false
         }
         .accessibilityHidden(true)
     }

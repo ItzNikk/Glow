@@ -7,6 +7,7 @@ struct AsyncThumbView: View {
     var cornerRadius: CGFloat = 12
     var maxPixelSize: Int = 640
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var image: UIImage?
     @State private var loadedURL: URL?
 
@@ -51,8 +52,10 @@ struct AsyncThumbView: View {
         }
         if let fetched = await GlowImageLoader.shared.image(for: url, maxPixelSize: maxPixelSize) {
             guard !Task.isCancelled else { return }
-            image = fetched
-            loadedURL = url
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                image = fetched
+                loadedURL = url
+            }
         }
     }
 }

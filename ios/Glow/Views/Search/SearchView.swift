@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SearchView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var store: LocalStore
     @EnvironmentObject private var neuro: GlowNeuroEngine
     @EnvironmentObject private var player: GlowPlayerManager
@@ -259,7 +260,7 @@ struct SearchView: View {
             }
             .padding(.horizontal, 14)
         }
-        .animation(.easeOut(duration: 0.18), value: filter)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: filter)
     }
 
     // MARK: - Suggestions & Recent Searches

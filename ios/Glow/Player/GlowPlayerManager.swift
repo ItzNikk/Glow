@@ -4,6 +4,12 @@ import MediaPlayer
 import UIKit
 import Combine
 import SwiftUI
+import Observation
+
+@Observable
+private final class PlaybackClock {
+    var seconds: Double = 0
+}
 
 struct AudioTrackChoice: Identifiable, Equatable {
     let id: String
@@ -45,7 +51,11 @@ final class GlowPlayerManager: ObservableObject {
     @Published var isUsingWebFallback: Bool = false
     @Published var canUseWebFallback: Bool = false
 
-    @Published var currentTime: Double = 0
+    private let clock = PlaybackClock()
+    var currentTime: Double {
+        get { clock.seconds }
+        set { clock.seconds = newValue }
+    }
     @Published var duration: Double = 0
     @Published var isLiveStream: Bool = false
     @Published var seekableStart: Double = 0
@@ -302,10 +312,28 @@ final class GlowPlayerManager: ObservableObject {
     }
 
     func addToQueue(_ video: VideoItem) {
-        if !queue.contains(where: { $0.id == video.id }) {
-            queue.append(video)
-            showToast("Added to queue")
+        enqueue([video])
+    }
+
+    func enqueue(_ items: [VideoItem], playNext: Bool = false) {
+        var seen = Set<String>()
+        let incoming = items.filter { $0.id != currentVideo?.id && seen.insert($0.id).inserted }
+        guard !incoming.isEmpty else { return }
+        var updated = queue
+        if playNext {
+            updated.removeAll { seen.contains($0.id) }
+            let index = updated.firstIndex { $0.id == currentVideo?.id }
+            updated.insert(contentsOf: incoming, at: index.map { $0 + 1 } ?? 0)
+            if shuffleEnabled { toggleShuffle() }
+            if repeatMode == .one { repeatMode = .off }
+        } else {
+            let existing = Set(queue.map(\.id))
+            updated.append(contentsOf: incoming.filter { !existing.contains($0.id) })
         }
+        guard updated != queue else { showToast("Already in queue"); return }
+        queue = updated
+        queueIndex = updated.firstIndex { $0.id == currentVideo?.id } ?? -1
+        showToast(playNext ? "Playing next" : "Added to queue")
     }
 
     func removeFromQueue(at offsets: IndexSet) {
@@ -1016,6 +1044,7 @@ final class GlowPlayerManager: ObservableObject {
     private func playQueuedVideo(at index: Int) {
         guard queue.indices.contains(index) else { return }
         let item = queue[index]
+        if item.isMusic != currentVideo?.isMusic { isAudioMode = item.isMusic }
         let audioOnly = isAudioMode
         Task { await loadAndStart(video: item, audioOnly: audioOnly) }
     }

@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct HomeView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var store: LocalStore
     @EnvironmentObject private var neuro: GlowNeuroEngine
     @EnvironmentObject private var player: GlowPlayerManager
@@ -178,7 +179,7 @@ struct HomeView: View {
                                         if !store.isIncognito {
                                             HomeFeedCache.shared.removeVideoEverywhere(videoID: video.id)
                                         }
-                                        withAnimation {
+                                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
                                             videos.removeAll(where: { $0.id == video.id })
                                             subShelf.removeAll(where: { $0.id == video.id })
                                         }
@@ -203,7 +204,7 @@ struct HomeView: View {
                                     if !store.isIncognito {
                                         HomeFeedCache.shared.removeVideoEverywhere(videoID: video.id)
                                     }
-                                    withAnimation {
+                                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
                                         videos.removeAll(where: { $0.id == video.id })
                                         subShelf.removeAll(where: { $0.id == video.id })
                                     }
@@ -261,12 +262,12 @@ struct HomeView: View {
                     await refreshAsync()
                 }
                 .onChange(of: player.homeScrollTopTick) { _, _ in
-                    withAnimation(.easeOut(duration: 0.20)) {
+                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.24)) {
                         scrollProxy.scrollTo("home-top", anchor: .top)
                     }
                 }
                 .onChange(of: player.homeRefreshTick) { _, _ in
-                    withAnimation(.easeOut(duration: 0.20)) {
+                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.24)) {
                         scrollProxy.scrollTo("home-top", anchor: .top)
                     }
                     Task { await refreshAsync() }

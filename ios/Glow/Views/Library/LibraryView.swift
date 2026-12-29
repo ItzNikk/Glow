@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct LibraryView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var store: LocalStore
     @EnvironmentObject private var neuro: GlowNeuroEngine
     @EnvironmentObject private var player: GlowPlayerManager
@@ -55,7 +56,7 @@ struct LibraryView: View {
                     }
                 }
                 .padding(.bottom, 110)
-                .animation(.easeOut(duration: 0.18), value: store.isIncognito)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: store.isIncognito)
             }
             .glowProgressiveEdgeBlur(.top, enabled: store.settings.progressiveBlurEnabled)
         }

@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SubscriptionsView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var store: LocalStore
 
     @State private var feed: [VideoItem] = []
@@ -71,8 +72,7 @@ struct SubscriptionsView: View {
                 }
                 .padding(.top, 8)
                 .padding(.bottom, 100)
-                .animation(.easeOut(duration: 0.18), value: isLoading)
-                .animation(.easeOut(duration: 0.18), value: store.isIncognito)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: store.isIncognito)
             }
             .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         }

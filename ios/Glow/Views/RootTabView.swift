@@ -13,6 +13,7 @@ struct RootTabView: View {
     @EnvironmentObject private var store: LocalStore
     @EnvironmentObject private var player: GlowPlayerManager
     @EnvironmentObject private var notifier: SubscriptionNotificationManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var shortsController = ShortsFeedController()
@@ -170,27 +171,24 @@ struct RootTabView: View {
         )
     }
 
-    @ViewBuilder
+    private var showsMiniPlayer: Bool {
+        player.currentVideo != nil && selectedTab != .shorts &&
+            !player.isVideoSheetPresented && !player.isMusicSheetPresented
+    }
+
     private var tabContent: some View {
         ZStack {
             baseTabView
                 .glowTabBarMinimize()
 
-            if player.currentVideo != nil &&
-                selectedTab != .shorts &&
-                !player.isVideoSheetPresented &&
-                !player.isMusicSheetPresented {
-                FloatingMiniPlayer()
-                    .transition(.asymmetric(
-                        insertion: .scale(scale: 0.90).combined(with: .move(edge: .bottom)).combined(with: .opacity),
-                        removal: .scale(scale: 0.92).combined(with: .opacity)
-                    ))
+            Group {
+                if showsMiniPlayer {
+                    FloatingMiniPlayer()
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showsMiniPlayer)
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.90), value: player.currentVideo?.id)
-        .animation(.spring(response: 0.26, dampingFraction: 0.90), value: player.isVideoSheetPresented)
-        .animation(.spring(response: 0.26, dampingFraction: 0.90), value: player.isMusicSheetPresented)
-        .animation(.spring(response: 0.24, dampingFraction: 0.92), value: selectedTab)
     }
 
     private var baseTabView: some View {

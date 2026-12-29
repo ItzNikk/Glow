@@ -51,6 +51,12 @@ struct PlaylistView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .glowGlassButtonStyle()
+                        Menu {
+                            Button("Play next", systemImage: "text.insert") { player.enqueue(items, playNext: true) }
+                            Button("Add to queue", systemImage: "text.append") { player.enqueue(items) }
+                        } label: {
+                            Label("Queue", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+                        }
                     }
                     .listRowBackground(Color.clear)
                 }

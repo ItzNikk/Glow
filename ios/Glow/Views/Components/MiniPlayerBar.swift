@@ -7,6 +7,7 @@ import AVFoundation
 /// - Swipe into the LEFT or RIGHT edge to tuck/stash WITHOUT ending playback; tap or drag back out to reopen!
 /// - Tap the close "✕" button or swipe far down to stop playback.
 struct FloatingMiniPlayer: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var player: GlowPlayerManager
     @EnvironmentObject private var store: LocalStore
 
@@ -63,7 +64,7 @@ struct FloatingMiniPlayer: View {
                                     || (edge == .right && value.translation.width < -24)
                                 if pulledInward {
                                     GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                                    withAnimation(Self.motionSpring) {
+                                    withAnimation(reduceMotion ? nil : Self.motionSpring) {
                                         stashedEdge = nil
                                     }
                                 }
@@ -75,8 +76,8 @@ struct FloatingMiniPlayer: View {
                     .position(x: anchor.x + dragOffset.width, y: anchor.y + dragOffset.height)
                     .scaleEffect(isDismissing ? 0.72 : (isAppeared ? (isDragging ? 1.03 : 1.0) : 0.86))
                     .opacity(isDismissing ? 0 : (isAppeared ? 1 : 0))
-                    .animation(Self.motionSpring, value: player.isAudioMode)
-                    .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.82), value: isDragging)
+                    .animation(reduceMotion ? nil : Self.motionSpring, value: player.isAudioMode)
+                    .animation(reduceMotion ? nil : .interactiveSpring(response: 0.28, dampingFraction: 0.82), value: isDragging)
                     .transition(.scale(scale: 0.86).combined(with: .opacity))
                     .gesture(
                         DragGesture(minimumDistance: 6)
@@ -103,7 +104,7 @@ struct FloatingMiniPlayer: View {
                                     // Tuck safely into the screen edge WITHOUT ending playback!
                                     let targetEdge: StashEdge = stashLeft ? .left : .right
                                     GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                                    withAnimation(Self.motionSpring) {
+                                    withAnimation(reduceMotion ? nil : Self.motionSpring) {
                                         corner = targetEdge == .left
                                             ? (endY < geo.size.height / 2 ? .topLeft : .bottomLeft)
                                             : (endY < geo.size.height / 2 ? .topRight : .bottomRight)
@@ -122,7 +123,7 @@ struct FloatingMiniPlayer: View {
                                         target = endX < midX ? .bottomLeft : .bottomRight
                                     }
                                     GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                                    withAnimation(Self.motionSpring) {
+                                    withAnimation(reduceMotion ? nil : Self.motionSpring) {
                                         corner = target
                                         dragOffset = .zero
                                     }
@@ -134,7 +135,7 @@ struct FloatingMiniPlayer: View {
         .ignoresSafeArea(.keyboard)
         .onAppear {
             isDismissing = false
-            withAnimation(Self.motionSpring) {
+            withAnimation(reduceMotion ? nil : Self.motionSpring) {
                 isAppeared = true
             }
         }
@@ -147,7 +148,7 @@ struct FloatingMiniPlayer: View {
             dismissTask = nil
             isDismissing = false
             dragOffset = .zero
-            withAnimation(Self.motionSpring) {
+            withAnimation(reduceMotion ? nil : Self.motionSpring) {
                 isAppeared = true
             }
         }
@@ -156,7 +157,7 @@ struct FloatingMiniPlayer: View {
     private func dismissMiniPlayer(slideOffset: CGSize? = nil) {
         guard !isDismissing else { return }
         GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-        withAnimation(Self.motionSpring) {
+        withAnimation(reduceMotion ? nil : Self.motionSpring) {
             isDismissing = true
             if let slideOffset {
                 dragOffset = slideOffset
@@ -175,7 +176,7 @@ struct FloatingMiniPlayer: View {
     private func stashedTab(edge: StashEdge) -> some View {
         Button {
             GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-            withAnimation(Self.motionSpring) {
+            withAnimation(reduceMotion ? nil : Self.motionSpring) {
                 stashedEdge = nil
             }
         } label: {

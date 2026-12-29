@@ -73,7 +73,7 @@ struct MusicView: View {
         guard !store.isIncognito else { return [] }
         var seeds: [String] = []
         var seen = Set<String>()
-        for q in store.musicRecentSearches.prefix(2) {
+        for q in store.musicRecentSearches.prefix(1) {
             let key = q.lowercased()
             if seen.insert(key).inserted { seeds.append(q) }
         }
@@ -115,8 +115,9 @@ struct MusicView: View {
 
     private var autoMixes: [(id: String, title: String, subtitle: String, icon: String, color: Color, items: [VideoItem])] {
         var list: [(String, String, String, String, Color, [VideoItem])] = []
-        if !smartMixTracks.isEmpty {
-            list.append(("smart", "Smart Mix", "Your taste + discovery", "sparkles", .red, smartMixTracks))
+        let smart = smartMixTracks
+        if !smart.isEmpty {
+            list.append(("smart", "Smart Mix", "Your taste + discovery", "sparkles", .red, smart))
         }
         if !likedSongs.isEmpty {
             list.append(("liked", "Liked Songs", "\(likedSongs.count) tracks", "heart.fill", .pink, likedSongs))
@@ -200,6 +201,14 @@ struct MusicView: View {
             MusicMixBuilder()
         }
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    PlaybackQueue().navigationTitle("Queue")
+                } label: {
+                    Label("Queue", systemImage: "list.bullet")
+                }
+                .disabled(player.queue.isEmpty)
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 NavigationLink {
                     SearchView(initialFilter: .music)
@@ -359,8 +368,9 @@ struct MusicView: View {
                 LazyHStack(spacing: 12) {
                     ForEach(autoMixes, id: \.id) { mix in
                         Button {
+                            if mix.id == "smart" { startSmartPlay(); return }
                             GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                            let shuffled = mix.id == "smart" || mix.id == "radio" ? mix.items.shuffled() : mix.items
+                            let shuffled = mix.id == "radio" ? mix.items.shuffled() : mix.items
                             if let first = shuffled.first {
                                 player.playMusic(first, inQueue: shuffled)
                             }
@@ -388,6 +398,14 @@ struct MusicView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Play next", systemImage: "text.insert") {
+                                player.enqueue(queueTracks(mix.items, smart: mix.id == "smart"), playNext: true)
+                            }
+                            Button("Add to queue", systemImage: "text.append") {
+                                player.enqueue(queueTracks(mix.items, smart: mix.id == "smart"))
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal)
@@ -499,6 +517,10 @@ struct MusicView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Play next", systemImage: "text.insert") { player.enqueue(queueTracks([track]), playNext: true) }
+                            Button("Add to queue", systemImage: "text.append") { player.enqueue(queueTracks([track])) }
+                        }
                     }
                 }
                 .padding(.horizontal)
@@ -508,9 +530,19 @@ struct MusicView: View {
 
     // MARK: - Actions
 
+    private func queueTracks(_ items: [VideoItem], smart: Bool = false) -> [VideoItem] {
+        let ordered = smart ? MusicTaste(store: store).rank(items, limit: 40) : items
+        return ordered.map { item in
+            var song = item
+            song.isMusic = true
+            return song
+        }
+    }
+
     private func startSmartPlay() {
-        let mix = smartMixTracks.shuffled()
+        let mix = MusicTaste(store: store).rank(smartMixTracks, limit: 40)
         guard let first = mix.first else { return }
+        if player.shuffleEnabled { player.toggleShuffle() }
         GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
         player.playMusic(first, inQueue: mix)
     }
