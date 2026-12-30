@@ -55,11 +55,17 @@ struct MusicView: View {
     @State private var selectedArtist: VideoItem?
 
     private var artistTracks: [VideoItem] {
-        var seen = Set<String>()
-        let tracks = recentMusic + likedSongs + shelves.flatMap(\.items)
-        return Array(tracks.lazy.filter {
-            !$0.channelName.isEmpty && seen.insert($0.channelName.lowercased()).inserted
-        }.prefix(16))
+        var seenNames = Set<String>()
+        var seenTracks = Set<String>()
+        var artists: [VideoItem] = []
+        for track in recentMusic + likedSongs + shelves.flatMap(\.items) {
+            let name = track.channelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !name.isEmpty, !seenTracks.contains(track.id), seenNames.insert(name).inserted else { continue }
+            seenTracks.insert(track.id)
+            artists.append(track)
+            if artists.count == 16 { break }
+        }
+        return artists
     }
 
     private var topArtistSeeds: [String] {
@@ -171,12 +177,13 @@ struct MusicView: View {
 
                 moodChipBar
 
-                if !artistTracks.isEmpty {
+                let artists = artistTracks
+                if !artists.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Artists").font(.title3.bold()).padding(.horizontal)
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(alignment: .top, spacing: 14) {
-                                ForEach(artistTracks) { track in
+                                ForEach(artists) { track in
                                     Button {
                                         if track.channelId.isEmpty {
                                             navigateToMusicSearchQuery = track.channelName
