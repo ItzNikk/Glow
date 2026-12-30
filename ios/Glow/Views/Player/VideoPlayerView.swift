@@ -20,6 +20,8 @@ struct VideoPlayerView: View {
     @State private var showSummary: Bool = false
     @State private var isScrubbing: Bool = false
     @State private var scrubValue: Double = 0
+    @State private var scrubStartBound: Double = 0
+    @State private var scrubEndBound: Double = 0
     @State private var fillMode: Bool = false
 
     // Phase 3 overlay controls & gestures
@@ -249,9 +251,13 @@ struct VideoPlayerView: View {
                     player: player.player,
                     togglePiPTrigger: $togglePiP,
                     videoGravity: fillMode ? .resizeAspectFill : .resizeAspect,
-                    autoPiPEnabled: store.settings.autoPiPEnabled && player.isPlaying,
+                    autoPiPEnabled: store.settings.autoPiPEnabled && player.isPlaying && !player.isAudioMode,
+                    backgroundAudioEnabled: store.settings.backgroundAudioEnabled,
                     onRestoreFromPiP: {
                         player.isVideoSheetPresented = true
+                    },
+                    onPiPStateChange: { active in
+                        player.setPiPActive(active)
                     }
                 )
             }
@@ -262,9 +268,11 @@ struct VideoPlayerView: View {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
-                        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                        player.skipBy(-10)
-                        showSeekFeedback("-10s")
+                        if !player.isLiveStream || player.hasLiveDVR {
+                            GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                            player.skipBy(-10)
+                            showSeekFeedback("-10s")
+                        }
                     }
                     .onTapGesture(count: 1) {
                         toggleControls()
@@ -279,9 +287,11 @@ struct VideoPlayerView: View {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
-                        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                        player.skipBy(10)
-                        showSeekFeedback("+10s")
+                        if !player.isLiveStream || (player.hasLiveDVR && !player.isAtLiveEdge) {
+                            GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                            player.skipBy(10)
+                            showSeekFeedback("+10s")
+                        }
                     }
                     .onTapGesture(count: 1) {
                         toggleControls()
@@ -411,7 +421,7 @@ struct VideoPlayerView: View {
         .gesture(
             DragGesture(minimumDistance: 20)
                 .onChanged { value in
-                    guard !isFull, !isScreenLocked else { return }
+                    guard !isFull, !isScreenLocked, !isScrubbing else { return }
                     let isEdgeBack = value.startLocation.x < 34 && value.translation.width > 0 && abs(value.translation.width) > abs(value.translation.height)
                     let isSwipeDown = value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width)
                     if isSwipeDown || isEdgeBack {
@@ -419,7 +429,7 @@ struct VideoPlayerView: View {
                     }
                 }
                 .onEnded { value in
-                    guard !isFull, !isScreenLocked else { return }
+                    guard !isFull, !isScreenLocked, !isScrubbing else { return }
                     let edgeBackDone = value.startLocation.x < 34 && value.translation.width > 70
                     let swipeDownDone = value.translation.height > 65 || value.predictedEndTranslation.height > 140
                     if swipeDownDone || edgeBackDone {
@@ -511,6 +521,9 @@ struct VideoPlayerView: View {
 
                 // Center transport controls
                 HStack(spacing: 38) {
+                    let canRewind = !player.isLiveStream || player.hasLiveDVR
+                    let canForward = !player.isLiveStream || (player.hasLiveDVR && !player.isAtLiveEdge)
+
                     Button {
                         GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                         player.skipBy(-10)
@@ -523,6 +536,8 @@ struct VideoPlayerView: View {
                             .frame(width: 44, height: 44)
                             .background(Color.black.opacity(0.45), in: Circle())
                     }
+                    .disabled(!canRewind)
+                    .opacity(canRewind ? 1.0 : 0.35)
 
                     Button {
                         GlowHaptics.light(enabled: store.settings.hapticsEnabled)
@@ -548,6 +563,8 @@ struct VideoPlayerView: View {
                             .frame(width: 44, height: 44)
                             .background(Color.black.opacity(0.45), in: Circle())
                     }
+                    .disabled(!canForward)
+                    .opacity(canForward ? 1.0 : 0.35)
                 }
 
                 Spacer()
@@ -556,7 +573,9 @@ struct VideoPlayerView: View {
                 HStack(spacing: 8) {
                     if player.isLiveStream {
                         Button {
+                            GlowHaptics.light(enabled: store.settings.hapticsEnabled)
                             player.seekToLiveEdge()
+                            scheduleAutoHide()
                         } label: {
                             HStack(spacing: 5) {
                                 Circle()
@@ -572,10 +591,32 @@ struct VideoPlayerView: View {
                         }
                         .buttonStyle(.plain)
 
+                        let displayedLiveTime = isScrubbing ? scrubValue : player.currentTime
                         if isScrubbing || !player.isAtLiveEdge {
-                            Text("-\(GlowFormat.duration(max(0, player.seekableEnd - (isScrubbing ? scrubValue : player.currentTime))))")
+                            Text("-\(GlowFormat.duration(max(0, player.seekableEnd - displayedLiveTime)))")
                                 .font(.caption.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.white.opacity(0.9))
+                        }
+
+                        if player.hasLiveDVR && (displayedLiveTime - player.seekableStart) > 15 {
+                            Button {
+                                GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                                player.seekToLiveStart()
+                                scheduleAutoHide()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "backward.end.fill")
+                                        .font(.system(size: 9, weight: .bold))
+                                    Text("Start")
+                                        .font(.caption2.weight(.bold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.black.opacity(0.5), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Jump to start of live DVR")
                         }
                     } else {
                         Text("\(GlowFormat.duration(isScrubbing ? scrubValue : player.currentTime)) / \(GlowFormat.duration(player.duration))")
@@ -616,11 +657,21 @@ struct VideoPlayerView: View {
     }
 
     private var thinRedTimeline: some View {
-        let isLiveDVR = player.isLiveStream && player.seekableEnd > player.seekableStart
-        let startBound = isLiveDVR ? player.seekableStart : 0.0
-        let total = max(1.0, isLiveDVR ? (player.seekableEnd - player.seekableStart) : player.duration)
+        let isLiveDVR = player.isLiveStream && player.hasLiveDVR
+        let startBound = isScrubbing ? scrubStartBound : (isLiveDVR ? player.seekableStart : 0.0)
+        let endBound = isScrubbing ? scrubEndBound : (isLiveDVR ? player.seekableEnd : player.duration)
+        let total = max(1.0, endBound - startBound)
         let rawCurrent = isScrubbing ? scrubValue : player.currentTime
-        let progress = max(0.0, min(1.0, (rawCurrent - startBound) / total))
+        let progress: Double = {
+            if player.isLiveStream && !isLiveDVR {
+                return 1.0
+            }
+            if isLiveDVR && player.isAtLiveEdge && !isScrubbing && total > 20 {
+                return 1.0
+            }
+            return max(0.0, min(1.0, (rawCurrent - startBound) / total))
+        }()
+        let showThumb = (!player.isLiveStream || isLiveDVR) && (controlsVisible || isScrubbing)
 
         return GeometryReader { geo in
             let width = max(1, geo.size.width)
@@ -636,7 +687,7 @@ struct VideoPlayerView: View {
                     .frame(width: width * progress, height: isScrubbing ? 5 : 3)
 
                 // SponsorBlock segments (non-live only)
-                if !isLiveDVR && !player.sponsorSegments.isEmpty && player.duration > 0 {
+                if !player.isLiveStream && !player.sponsorSegments.isEmpty && player.duration > 0 {
                     ForEach(player.sponsorSegments) { seg in
                         let startFrac = max(0, min(1, seg.startSeconds / total))
                         let endFrac = max(startFrac, min(1, seg.endSeconds / total))
@@ -648,7 +699,7 @@ struct VideoPlayerView: View {
                 }
 
                 // Chapter break ticks
-                if !isLiveDVR && !player.chapters.isEmpty && player.duration > 0 {
+                if !player.isLiveStream && !player.chapters.isEmpty && player.duration > 0 {
                     ForEach(player.chapters) { chapter in
                         if chapter.startSeconds > 1 {
                             let frac = max(0, min(1, chapter.startSeconds / total))
@@ -663,7 +714,7 @@ struct VideoPlayerView: View {
                 // Scrub thumb
                 Circle()
                     .fill(Color.red)
-                    .frame(width: controlsVisible || isScrubbing ? 13 : 0, height: controlsVisible || isScrubbing ? 13 : 0)
+                    .frame(width: showThumb ? 13 : 0, height: showThumb ? 13 : 0)
                     .offset(x: max(0, min(width - 13, (width * progress) - 6.5)))
             }
             .frame(maxHeight: .infinity, alignment: .bottom)
@@ -672,18 +723,25 @@ struct VideoPlayerView: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         if !isScrubbing {
+                            scrubStartBound = isLiveDVR ? player.seekableStart : 0.0
+                            scrubEndBound = isLiveDVR ? player.seekableEnd : player.duration
                             isScrubbing = true
                             controlsVisible = true
                             hideControlsTask?.cancel()
                         }
+                        let activeTotal = max(1.0, scrubEndBound - scrubStartBound)
                         let frac = max(0, min(1, value.location.x / width))
-                        scrubValue = startBound + (frac * total)
+                        scrubValue = scrubStartBound + (frac * activeTotal)
                     }
                     .onEnded { value in
+                        let activeStart = scrubStartBound
+                        let activeTotal = max(1.0, scrubEndBound - scrubStartBound)
                         let frac = max(0, min(1, value.location.x / width))
-                        let target = startBound + (frac * total)
-                        if isLiveDVR && frac >= 0.995 {
+                        let target = activeStart + (frac * activeTotal)
+                        if isLiveDVR && frac >= 0.985 {
                             player.seekToLiveEdge()
+                        } else if isLiveDVR && frac <= 0.015 {
+                            player.seekToLiveStart()
                         } else {
                             player.seek(to: target)
                         }

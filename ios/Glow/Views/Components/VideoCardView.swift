@@ -108,10 +108,10 @@ struct VideoCardView: View {
             HStack(alignment: .top, spacing: 11) {
                 tappableChannelAvatar(size: 36)
 
-                Button {
-                    player.playVideo(video)
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Button {
+                        player.playVideo(video)
+                    } label: {
                         Text(displayTitle)
                             .font(GlowFont.videoTitle)
                             .tracking(-0.15)
@@ -119,18 +119,15 @@ struct VideoCardView: View {
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                             .multilineTextAlignment(.leading)
-
-                        Text(metadataLine)
-                            .font(GlowFont.meta)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.92)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.trailing, 2)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+
+                    channelAndStatsLine
                 }
-                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 2)
 
                 actionMenu
             }
@@ -198,8 +195,10 @@ struct VideoCardView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Open \(store.resolvedChannelName(channelId: video.channelId, current: video.channelName)) channel")
                 } else {
                     HStack(spacing: 5) {
                         channelAvatarView(size: 16)
@@ -334,11 +333,50 @@ struct VideoCardView: View {
         )
     }
 
-    private var metadataLine: String {
-        let name = store.resolvedChannelName(channelId: video.channelId, current: video.channelName)
-        return [name, video.viewCountText, video.publishedText]
+    private var resolvedChannelName: String {
+        store.resolvedChannelName(channelId: video.channelId, current: video.channelName)
+    }
+
+    private var statsLine: String {
+        [video.viewCountText, video.publishedText]
             .filter { !$0.isEmpty }
             .joined(separator: " • ")
+    }
+
+    private var channelAndStatsLine: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            if !video.channelId.isEmpty && !resolvedChannelName.isEmpty {
+                NavigationLink(value: AppRoute.channel(video.channelId, resolvedChannelName)) {
+                    Text(resolvedChannelName)
+                        .font(GlowFont.meta)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open \(resolvedChannelName) channel")
+            } else if !resolvedChannelName.isEmpty {
+                Text(resolvedChannelName)
+                    .font(GlowFont.meta)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            if !statsLine.isEmpty {
+                Button {
+                    player.playVideo(video)
+                } label: {
+                    Text(resolvedChannelName.isEmpty ? statsLine : " • \(statsLine)")
+                        .font(GlowFont.meta)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .layoutPriority(-1)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -353,11 +391,15 @@ struct CompactVideoRow: View {
         return store.watchProgress(for: video.id)
     }
 
+    private var resolvedChannelName: String {
+        store.resolvedChannelName(channelId: video.channelId, current: video.channelName)
+    }
+
     var body: some View {
-        Button {
-            player.playVideo(video)
-        } label: {
-            HStack(spacing: 12) {
+        HStack(spacing: 12) {
+            Button {
+                player.playVideo(video)
+            } label: {
                 ZStack(alignment: .bottomTrailing) {
                     AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 0)
                         .frame(width: video.isMusic ? 56 : 132, height: video.isMusic ? 56 : 74)
@@ -383,24 +425,58 @@ struct CompactVideoRow: View {
                 }
                 .frame(width: video.isMusic ? 56 : 132, height: video.isMusic ? 56 : 74)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
 
-                VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 4) {
+                Button {
+                    player.playVideo(video)
+                } label: {
                     Text(video.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
-                    Text([
-                        store.resolvedChannelName(channelId: video.channelId, current: video.channelName),
-                        video.viewCountText
-                    ].filter { !$0.isEmpty }.joined(separator: " • "))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
-                Spacer()
+                .buttonStyle(.plain)
+
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    if !video.channelId.isEmpty && !resolvedChannelName.isEmpty {
+                        NavigationLink(value: AppRoute.channel(video.channelId, resolvedChannelName)) {
+                            Text(resolvedChannelName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open \(resolvedChannelName) channel")
+                    } else if !resolvedChannelName.isEmpty {
+                        Text(resolvedChannelName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    if !video.viewCountText.isEmpty {
+                        Button {
+                            player.playVideo(video)
+                        } label: {
+                            Text(resolvedChannelName.isEmpty ? video.viewCountText : " • \(video.viewCountText)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .layoutPriority(-1)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            Spacer(minLength: 0)
         }
-        .buttonStyle(.plain)
     }
 }

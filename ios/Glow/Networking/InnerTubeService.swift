@@ -277,6 +277,39 @@ actor InnerTubeService {
         return (page.bundle.videos.filter { !$0.isShort }, page.continuation)
     }
 
+    func songRadio(seed: VideoItem, excluding: Set<String>) async -> [VideoItem] {
+        let client = YouTubeClientConfig.webRemix
+        let body: [String: Any] = [
+            "context": client.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
+            "videoId": seed.id,
+            "playlistId": "RDAMVM" + seed.id,
+            "isAudioOnly": true
+        ]
+        var seen = excluding
+        var songs: [VideoItem] = []
+        if let json = try? await postJSON(urlString: YouTubeClientConfig.apiYouTubeMusic + "next",
+                                         client: client, origin: YouTubeClientConfig.originYouTubeMusic, body: body) {
+            for (_, row) in InnerTubeParsers.collectObjects(in: json, matching: ["playlistPanelVideoRenderer"]) {
+                guard let id = row["videoId"] as? String, id.count == 11,
+                      row["unplayableText"] == nil, seen.insert(id).inserted else { continue }
+                let title = InnerTubeParsers.text(from: row["title"])
+                guard !title.isEmpty else { continue }
+                let byline = row["shortBylineText"] ?? row["longBylineText"]
+                let artist = InnerTubeParsers.collectObjects(in: byline ?? [:], matching: ["browseEndpoint"])
+                    .compactMap { $0.1["browseId"] as? String }.first { $0.hasPrefix("UC") }
+                let length = InnerTubeParsers.text(from: row["lengthText"])
+                songs.append(VideoItem(id: id, title: title, channelName: InnerTubeParsers.text(from: byline),
+                                       channelId: artist ?? "", durationSeconds: GlowFormat.parseDuration(length),
+                                       durationText: length, isMusic: true))
+            }
+        }
+        if songs.isEmpty, !Task.isCancelled,
+           let results = try? await search(query: seed.channelName + " " + seed.title + " songs", filter: .music) {
+            songs = results.videos.filter { seen.insert($0.id).inserted && !$0.isLive && !$0.isShort }
+        }
+        return songs
+    }
+
     func fetchMusicHome(seeds: [String] = [], mood: String? = nil) async throws -> [(title: String, items: [VideoItem])] {
         let _ = await ensureVisitorData()
         let cleanMood = mood?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -774,12 +807,12 @@ actor InnerTubeService {
 
     // MARK: - Channel & Playlist
 
-    func fetchChannel(channelId: String, fallbackName: String = "") async throws -> ChannelPageData {
+    func fetchChannel(channelId: String, fallbackName: String = "", home: Bool = false) async throws -> ChannelPageData {
         let _ = await ensureVisitorData()
         let body: [String: Any] = [
             "context": YouTubeClientConfig.web.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
             "browseId": channelId,
-            "params": "EgZ2aWRlb3PyBgQKAjoA" // Videos tab
+            "params": home ? "EghmZWF0dXJlZA==" : "EgZ2aWRlb3PyBgQKAjoA"
         ]
         let json = try await postJSON(
             urlString: "\(YouTubeClientConfig.apiYouTube)browse",
@@ -827,6 +860,46 @@ actor InnerTubeService {
             guard item.id.count == 11, seen.insert(item.id).inserted else { return nil }
             var copy = item
             copy.isShort = true
+            if copy.channelId.isEmpty { copy.channelId = channelId }
+            if copy.channelName.isEmpty { copy.channelName = fallbackName }
+            if copy.channelAvatarURL.isEmpty { copy.channelAvatarURL = fallbackAvatarURL }
+            return copy
+        }
+    }
+
+    func fetchChannelLive(channelId: String, fallbackName: String = "", fallbackAvatarURL: String = "") async throws -> [VideoItem] {
+        let _ = await ensureVisitorData()
+        let body: [String: Any] = [
+            "context": YouTubeClientConfig.web.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
+            "browseId": channelId,
+            "params": "EgdzdHJlYW1z8gYECgJ6AA==" // Streams (Live) tab
+        ]
+        var liveItems: [VideoItem] = []
+        if let json = try? await postJSON(
+            urlString: "\(YouTubeClientConfig.apiYouTube)browse",
+            client: .web,
+            origin: YouTubeClientConfig.originYouTube,
+            body: body
+        ) {
+            if let tabs = InnerTubeParsers.firstNode(in: json, path: ["contents", "twoColumnBrowseResultsRenderer", "tabs"]) as? [[String: Any]] {
+                if let selectedTab = tabs.compactMap({ $0["tabRenderer"] as? [String: Any] })
+                    .first(where: { ($0["selected"] as? Bool) == true }) {
+                    let tabTitle = ((selectedTab["title"] as? String) ?? "").lowercased()
+                    let tabParams = InnerTubeParsers.firstString(in: selectedTab, path: ["endpoint", "browseEndpoint", "params"]) ?? ""
+                    let isLiveTab = tabTitle.contains("live") || tabTitle.contains("stream") || tabParams.hasPrefix("EgdzdHJlYW1z")
+                    if isLiveTab, let content = selectedTab["content"] as? [String: Any] {
+                        liveItems = InnerTubeParsers.parseVideos(from: content).filter { !$0.isShort }
+                    }
+                }
+            } else {
+                liveItems = InnerTubeParsers.parseVideos(from: json).filter { !$0.isShort }
+            }
+        }
+
+        var seen = Set<String>()
+        return liveItems.compactMap { item in
+            guard item.id.count == 11, seen.insert(item.id).inserted else { return nil }
+            var copy = item
             if copy.channelId.isEmpty { copy.channelId = channelId }
             if copy.channelName.isEmpty { copy.channelName = fallbackName }
             if copy.channelAvatarURL.isEmpty { copy.channelAvatarURL = fallbackAvatarURL }

@@ -11,6 +11,8 @@ struct ChannelView: View {
 
     @State private var data: ChannelPageData?
     @State private var shortsItems: [VideoItem] = []
+    @State private var featured: [VideoItem]?
+    @State private var liveItems: [VideoItem] = []
     @State private var playlistItems: [PlaylistSummary] = []
     @State private var tab: ChannelTab = .videos
     @State private var sortOrder: SortOrder = .latest
@@ -18,13 +20,17 @@ struct ChannelView: View {
     @State private var isLoading = false
     @State private var isLoadingShorts = false
     @State private var loadedShorts = false
+    @State private var isLoadingLive = false
+    @State private var loadedLive = false
     @State private var isLoadingPlaylists = false
     @State private var loadedPlaylists = false
     @State private var errorMessage: String?
 
     enum ChannelTab: String, CaseIterable {
+        case home = "Home"
         case videos = "Videos"
         case shorts = "Shorts"
+        case live = "Live"
         case playlists = "Playlists"
     }
 
@@ -51,6 +57,14 @@ struct ChannelView: View {
         }
     }
 
+    private var displayedLive: [VideoItem] {
+        switch sortOrder {
+        case .latest: return liveItems
+        case .popular: return liveItems.sorted { $0.viewCount > $1.viewCount }
+        case .oldest: return liveItems.reversed()
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             topBar
@@ -63,7 +77,7 @@ struct ChannelView: View {
 
                     underlineTabBar
 
-                    if tab == .videos || tab == .shorts {
+                    if tab == .videos || tab == .shorts || tab == .live {
                         sortPillsBar
                     }
 
@@ -79,6 +93,25 @@ struct ChannelView: View {
                         )
                     } else if data != nil {
                         switch tab {
+                        case .home:
+                            if let featured {
+                                if featured.isEmpty {
+                                    ContentUnavailableView("No featured videos", systemImage: "play.rectangle")
+                                } else {
+                                    ForEach(featured) { video in
+                                        VideoCardView(video: video, edgeToEdge: true)
+                                    }
+                                }
+                            } else {
+                                ProgressView("Loading featured videos?")
+                                    .frame(maxWidth: .infinity)
+                                    .task {
+                                        let page = try? await InnerTubeService.shared.fetchChannel(
+                                            channelId: channelId, fallbackName: fallbackName, home: true
+                                        )
+                                        if !Task.isCancelled { featured = page?.videos ?? [] }
+                                    }
+                            }
                         case .videos:
                             if displayedVideos.isEmpty {
                                 ContentUnavailableView(
@@ -116,6 +149,23 @@ struct ChannelView: View {
                                     ForEach(displayedShorts) { s in
                                         CompactShortTile(video: s, queue: displayedShorts)
                                     }
+                                }
+                            }
+                        case .live:
+                            if isLoadingLive {
+                                ProgressView("Loading Live streams…")
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 48)
+                            } else if displayedLive.isEmpty {
+                                ContentUnavailableView(
+                                    "No Live Streams",
+                                    systemImage: "dot.radiowaves.left.and.right",
+                                    description: Text("This channel doesn't have any live or past streams.")
+                                )
+                                .padding(.vertical, 36)
+                            } else {
+                                ForEach(displayedLive) { v in
+                                    VideoCardView(video: v, edgeToEdge: true)
                                 }
                             }
                         case .playlists:
@@ -164,6 +214,7 @@ struct ChannelView: View {
                 .animation(.easeOut(duration: 0.18), value: sortOrder)
             }
             .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
+            .simultaneousGesture(tabSwipeGesture)
         }
         .toolbar(.hidden, for: .navigationBar)
         .enableInteractivePopGesture()
@@ -175,10 +226,29 @@ struct ChannelView: View {
         .onChange(of: tab) { _, newTab in
             if newTab == .shorts && shortsItems.isEmpty && !loadedShorts {
                 Task { await loadShorts() }
+            } else if newTab == .live && liveItems.isEmpty && !loadedLive {
+                Task { await loadLive() }
             } else if newTab == .playlists && playlistItems.isEmpty && !loadedPlaylists {
                 Task { await loadPlaylists() }
             }
         }
+    }
+
+    private var tabSwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 24, coordinateSpace: .local)
+            .onEnded { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                guard value.startLocation.x > 24, abs(dx) > 56, abs(dx) > abs(dy) * 1.35 else { return }
+                let allTabs = ChannelTab.allCases
+                guard let idx = allTabs.firstIndex(of: tab) else { return }
+                let nextIdx = dx < 0 ? idx + 1 : idx - 1
+                guard allTabs.indices.contains(nextIdx) else { return }
+                GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                withAnimation(.easeOut(duration: 0.18)) {
+                    tab = allTabs[nextIdx]
+                }
+            }
     }
 
     // MARK: - Top Navigation Bar (matches YouTube channel screens)
@@ -353,37 +423,39 @@ struct ChannelView: View {
     // MARK: - Underline Tab Bar & Sort Pills
 
     private var underlineTabBar: some View {
-        HStack(spacing: 24) {
-            ForEach(ChannelTab.allCases, id: \.self) { t in
-                let active = (tab == t)
-                Button {
-                    if tab != t {
-                        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            tab = t
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 24) {
+                ForEach(ChannelTab.allCases, id: \.self) { t in
+                    let active = (tab == t)
+                    Button {
+                        if tab != t {
+                            GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                tab = t
+                            }
                         }
-                    }
-                } label: {
-                    VStack(spacing: 8) {
-                        Text(t.rawValue)
-                            .font(.subheadline.weight(active ? .bold : .medium))
-                            .foregroundStyle(active ? Color.primary : Color.secondary)
-                        ZStack {
-                            Color.clear.frame(height: 2)
-                            if active {
-                                Rectangle()
-                                    .fill(Color.primary)
-                                    .frame(height: 2)
-                                    .matchedGeometryEffect(id: "channel-tab-underline", in: tabUnderlineNS)
+                    } label: {
+                        VStack(spacing: 8) {
+                            Text(t.rawValue)
+                                .font(.subheadline.weight(active ? .bold : .medium))
+                                .foregroundStyle(active ? Color.primary : Color.secondary)
+                                .fixedSize()
+                            ZStack {
+                                Color.clear.frame(height: 2)
+                                if active {
+                                    Rectangle()
+                                        .fill(Color.primary)
+                                        .frame(height: 2)
+                                        .matchedGeometryEffect(id: "channel-tab-underline", in: tabUnderlineNS)
+                                }
                             }
                         }
                     }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
-            Spacer()
+            .padding(.horizontal, 14)
         }
-        .padding(.horizontal, 14)
         .overlay(alignment: .bottom) {
             Divider()
         }
@@ -428,6 +500,8 @@ struct ChannelView: View {
             }
             if tab == .shorts && shortsItems.isEmpty && !loadedShorts {
                 await loadShorts()
+            } else if tab == .live && liveItems.isEmpty && !loadedLive {
+                await loadLive()
             } else if tab == .playlists && playlistItems.isEmpty && !loadedPlaylists {
                 await loadPlaylists()
             }
@@ -451,6 +525,24 @@ struct ChannelView: View {
             fallbackAvatarURL: avatar
         ) {
             shortsItems = fetched
+        }
+    }
+
+    private func loadLive() async {
+        guard !isLoadingLive else { return }
+        isLoadingLive = true
+        defer {
+            isLoadingLive = false
+            loadedLive = true
+        }
+        let name = data?.info.name ?? fallbackName
+        let avatar = data?.info.avatarURL ?? ""
+        if let fetched = try? await InnerTubeService.shared.fetchChannelLive(
+            channelId: channelId,
+            fallbackName: name,
+            fallbackAvatarURL: avatar
+        ) {
+            liveItems = fetched
         }
     }
 

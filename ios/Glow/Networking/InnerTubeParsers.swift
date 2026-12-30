@@ -493,12 +493,17 @@ enum InnerTubeParsers {
               !videoId.isEmpty else { return nil }
         let title = text(from: obj["title"])
         guard !title.isEmpty else { return nil }
-        let subtitle = text(from: obj["subtitle"])
+        let runs = firstNode(in: obj, path: ["subtitle", "runs"]) as? [[String: Any]] ?? []
+        let artist = runs.first {
+            firstString(in: $0, path: ["navigationEndpoint", "browseEndpoint", "browseId"])?.hasPrefix("UC") == true
+        }
+        let subtitle = artist?["text"] as? String ?? text(from: obj["subtitle"])
         let thumb = bestThumbnail(from: firstNode(in: obj, path: ["thumbnailRenderer", "musicThumbnailRenderer", "thumbnail"]), fallbackVideoId: videoId)
         return VideoItem(
             id: videoId,
             title: title,
             channelName: subtitle,
+            channelId: firstString(in: artist, path: ["navigationEndpoint", "browseEndpoint", "browseId"]) ?? "",
             thumbnailURL: thumb,
             isMusic: true
         )

@@ -47,6 +47,7 @@ final class MusicCrossfade {
                 guard !Task.isCancelled, let self, self.targetID == next.id else { return }
                 let incoming = AVPlayer(playerItem: item)
                 incoming.volume = 0
+                item.preferredForwardBufferDuration = seconds + 2
                 self.candidate = Prepared(id: next.id, player: incoming, resolution: resolution, segments: segments)
             }
         }
@@ -78,7 +79,9 @@ final class MusicCrossfade {
                 }
                 let elapsed = incoming.currentTime().seconds
                 guard elapsed.isFinite else { return }
-                let angle = min(1, max(0, elapsed / remaining)) * .pi / 2
+                // Ease both ends of the equal-power curve to avoid abrupt level changes.
+                let progress = min(1, max(0, elapsed / remaining))
+                let angle = progress * progress * (3 - 2 * progress) * .pi / 2
                 source.volume = Float(cos(angle))
                 incoming.volume = Float(sin(angle))
             }

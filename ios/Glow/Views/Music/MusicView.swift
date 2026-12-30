@@ -52,6 +52,16 @@ struct MusicView: View {
         }
     }
 
+    @State private var selectedArtist: VideoItem?
+
+    private var artistTracks: [VideoItem] {
+        var seen = Set<String>()
+        let tracks = recentMusic + likedSongs + shelves.flatMap(\.items)
+        return Array(tracks.lazy.filter {
+            !$0.channelName.isEmpty && seen.insert($0.channelName.lowercased()).inserted
+        }.prefix(16))
+    }
+
     private var topArtistSeeds: [String] {
         guard !store.isIncognito else { return [] }
         var counts: [String: Int] = [:]
@@ -161,6 +171,35 @@ struct MusicView: View {
 
                 moodChipBar
 
+                if !artistTracks.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Artists").font(.title3.bold()).padding(.horizontal)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: 14) {
+                                ForEach(artistTracks) { track in
+                                    Button {
+                                        if track.channelId.isEmpty {
+                                            navigateToMusicSearchQuery = track.channelName
+                                        } else {
+                                            selectedArtist = track
+                                        }
+                                    } label: {
+                                        VStack(spacing: 8) {
+                                            AsyncThumbView(url: URL(string: track.channelAvatarURL) ?? track.highResThumbnailURL, cornerRadius: 36)
+                                                .frame(width: 72, height: 72)
+                                                .clipShape(Circle())
+                                            Text(track.channelName).font(.caption.weight(.medium))
+                                                .lineLimit(2).frame(width: 92)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal)
+                        }
+                    }
+                }
+
                 if !savedMusicSearches.isEmpty && selectedMood == "All" {
                     musicSearchHistoryChips
                 }
@@ -197,6 +236,9 @@ struct MusicView: View {
         }
         .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         .navigationTitle("Music")
+        .navigationDestination(item: $selectedArtist) { track in
+            ChannelView(channelId: track.channelId, fallbackName: track.channelName)
+        }
         .sheet(isPresented: $showMixBuilder) {
             MusicMixBuilder()
         }

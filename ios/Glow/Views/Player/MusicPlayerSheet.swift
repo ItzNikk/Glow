@@ -39,6 +39,7 @@ struct MusicPlayerSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
+                        Toggle("Infinite play", isOn: $player.infiniteMusic)
                         Picker("Crossfade", selection: $player.crossfadeSeconds) {
                             Text("Off").tag(0)
                             ForEach([2, 4, 6, 8, 10], id: \.self) { seconds in
@@ -72,10 +73,19 @@ struct MusicPlayerSheet: View {
                     .font(.title2.bold())
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
-                Text(player.currentVideo?.channelName ?? "")
+                if let track = player.currentVideo, !track.channelId.isEmpty {
+                    NavigationLink {
+                        ChannelView(channelId: track.channelId, fallbackName: track.channelName)
+                    } label: {
+                        Label(track.channelName, systemImage: "person.crop.circle")
+                            .font(.subheadline).lineLimit(1)
+                    }
+                } else {
+                    Text(player.currentVideo?.channelName ?? "")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                }
             }
             .padding(.horizontal, 24)
 

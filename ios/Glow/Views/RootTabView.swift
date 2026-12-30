@@ -88,6 +88,11 @@ struct RootTabView: View {
                 authenticate()
             }
         }
+        .onChange(of: player.isAudioMode) { _, audioOnly in
+            if audioOnly {
+                VideoSurfaceView.PlayerContainerUIView.stopForMusic(player.player)
+            }
+        }
         .onChange(of: player.shouldOpenShortsTab) { _, shouldOpen in
             if shouldOpen {
                 if selectedTab != .shorts {
@@ -182,12 +187,54 @@ struct RootTabView: View {
                 .glowTabBarMinimize()
 
             Group {
-                if showsMiniPlayer {
+                if showsMiniPlayer && !player.isAudioMode {
                     FloatingMiniPlayer()
                         .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showsMiniPlayer)
+        }
+    }
+
+    @ViewBuilder
+    private var musicPill: some View {
+        if showsMiniPlayer, player.isAudioMode, let track = player.currentVideo {
+            HStack(spacing: 4) {
+                Button {
+                    player.isMusicSheetPresented = true
+                } label: {
+                    HStack(spacing: 10) {
+                        AsyncThumbView(url: track.highResThumbnailURL, cornerRadius: 18)
+                            .frame(width: 36, height: 36)
+                            .clipShape(Circle())
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title).font(.subheadline.weight(.semibold))
+                            Text(track.channelName).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityHint("Opens Now Playing")
+                Button(action: player.togglePlayPause) {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
+                Button(action: player.playNext) {
+                    Image(systemName: "forward.fill").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Next song")
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .glowGlassCapsule()
+            .padding(.horizontal, 14)
+            .padding(.bottom, 6)
+            .contextMenu { Button("Stop playback", action: player.stop) }
         }
     }
 
@@ -200,6 +247,7 @@ struct RootTabView: View {
                             RouteDestinationView(route: route)
                         }
                 }
+                .safeAreaInset(edge: .bottom) { musicPill }
             }
             Tab("Shorts", systemImage: "play.square.stack.fill", value: GlowTab.shorts) {
                 ShortsView(controller: shortsController, isTabSelected: selectedTab == .shorts)
@@ -213,6 +261,7 @@ struct RootTabView: View {
                             RouteDestinationView(route: route)
                         }
                 }
+                .safeAreaInset(edge: .bottom) { musicPill }
             }
             Tab(store.isIncognito ? "Incognito" : "You", systemImage: store.isIncognito ? "eyeglasses" : "person.crop.circle.fill", value: GlowTab.you) {
                 NavigationStack {
@@ -221,6 +270,7 @@ struct RootTabView: View {
                             RouteDestinationView(route: route)
                         }
                 }
+                .safeAreaInset(edge: .bottom) { musicPill }
             }
         }
     }

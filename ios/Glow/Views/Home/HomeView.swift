@@ -623,26 +623,43 @@ struct HomeView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
                     ForEach(subShelf.prefix(10)) { video in
-                        Button {
-                            player.playVideo(video)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 12, maxPixelSize: 480)
-                                    .frame(width: 210, height: 118)
-                                    .clipped()
-                                Text(video.title)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                    .frame(width: 210, alignment: .leading)
-                                Text(store.resolvedChannelName(channelId: video.channelId, current: video.channelName))
+                        let resolvedName = store.resolvedChannelName(channelId: video.channelId, current: video.channelName)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Button {
+                                player.playVideo(video)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 12, maxPixelSize: 480)
+                                        .frame(width: 210, height: 118)
+                                        .clipped()
+                                    Text(video.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                        .frame(width: 210, alignment: .leading)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            if !video.channelId.isEmpty && !resolvedName.isEmpty {
+                                NavigationLink(value: AppRoute.channel(video.channelId, resolvedName)) {
+                                    Text(resolvedName)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .frame(width: 210, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Open \(resolvedName) channel")
+                            } else {
+                                Text(resolvedName)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                     .frame(width: 210, alignment: .leading)
                             }
                         }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 14)
