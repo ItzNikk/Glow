@@ -72,6 +72,7 @@ final class ShortsFeedController: ObservableObject {
 
     func activateTab(player mainPlayer: GlowPlayerManager, store: LocalStore, neuro: GlowNeuroEngine) {
         if consumePendingShort(mainPlayer: mainPlayer, store: store, neuro: neuro) {
+            isImmersiveFullscreen = false
             lastTrace = "pending"
             return
         }
@@ -586,9 +587,42 @@ final class ShortsFeedController: ObservableObject {
     }
 }
 
+private struct ShortsOriginPreview: UIViewRepresentable {
+    let snapshot: UIView
+
+    func makeUIView(context: Context) -> SnapshotHostView {
+        let container = SnapshotHostView()
+        container.isUserInteractionEnabled = false
+        container.clipsToBounds = true
+        return container
+    }
+
+    func updateUIView(_ container: SnapshotHostView, context: Context) {
+        if snapshot.superview !== container {
+            container.subviews.forEach { $0.removeFromSuperview() }
+            container.addSubview(snapshot)
+        }
+        snapshot.frame = container.bounds
+    }
+
+    final class SnapshotHostView: UIView {
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            for subview in subviews where subview.frame != bounds {
+                subview.frame = bounds
+            }
+        }
+    }
+}
+
 struct ShortsView: View {
     @ObservedObject var controller: ShortsFeedController
     var isTabSelected: Bool = true
+    var originPreview: UIView? = nil
+    var openingSourceFrame: CGRect? = nil
+    var openedShortID: String? = nil
+    var openingToken: UUID = UUID()
+    var returnTabLabel: String = "Home"
     var isOverlayMode: Bool = false
     var onDismissOverlay: (() -> Void)? = nil
 
@@ -599,6 +633,17 @@ struct ShortsView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var dragOffset: CGFloat = 0
+    @GestureState private var isBackTouchActive: Bool = false
+
+    @State private var transitionProgress: CGFloat = 1.0
+    @State private var lastHandledOpeningToken: UUID? = nil
+    @State private var isClosingToOrigin: Bool = false
+    @State private var closeTask: Task<Void, Never>? = nil
+
+    @State private var isBackGestureActive: Bool = false
+    @State private var backDragTranslation: CGSize = .zero
+    @State private var backDragProgress: CGFloat = 0
+    @State private var didCrossBackThreshold: Bool = false
 
     private var windowSafeInsets: UIEdgeInsets {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
@@ -626,149 +671,161 @@ struct ShortsView: View {
                     let realInsets = windowSafeInsets
                     let topInset = max(geo.safeAreaInsets.top, realInsets.top)
                     let bottomInset = max(geo.safeAreaInsets.bottom, realInsets.bottom)
+                    let containerGlobal = geo.frame(in: .global)
+                    let openT = max(0, min(1, transitionProgress))
 
-                    ZStack(alignment: .top) {
-                        Color.black
+                    let activeSourceFrame: CGRect? = isClosingToOrigin
+                        ? (controller.activeShortID == openedShortID ? openingSourceFrame : nil)
+                        : openingSourceFrame
+                    let validSource: CGRect? = {
+                        guard let f = activeSourceFrame, f.width > 10, f.height > 10 else { return nil }
+                        return f
+                    }()
 
-                        if controller.isFeedLoading && controller.shorts.isEmpty {
-                            ProgressView("Loading Shorts…")
-                                .tint(.white)
-                                .foregroundStyle(.white)
+                    let openScaleX: CGFloat = {
+                        if let source = validSource {
+                            let sx = max(0.16, min(1.0, source.width / pageSize.width))
+                            return sx + (1.0 - sx) * openT
+                        }
+                        return 0.92 + 0.08 * openT
+                    }()
+                    let openScaleY: CGFloat = {
+                        if let source = validSource {
+                            let sy = max(0.16, min(1.0, source.height / pageSize.height))
+                            return sy + (1.0 - sy) * openT
+                        }
+                        return 0.92 + 0.08 * openT
+                    }()
+                    let openOffsetX: CGFloat = {
+                        if let source = validSource {
+                            return (source.midX - containerGlobal.midX) * (1.0 - openT)
+                        }
+                        return isClosingToOrigin ? (pageSize.width * 0.42 * (1.0 - openT)) : 0
+                    }()
+                    let openOffsetY: CGFloat = {
+                        if let source = validSource {
+                            return (source.midY - containerGlobal.midY) * (1.0 - openT)
+                        }
+                        return 0
+                    }()
+                    let openCornerRadius: CGFloat = validSource != nil ? (14.0 * (1.0 - openT)) : (24.0 * (1.0 - openT))
+                    let openOpacity: Double = {
+                        if validSource != nil {
+                            return isClosingToOrigin ? Double(0.15 + 0.85 * openT) : Double(0.76 + 0.24 * openT)
+                        }
+                        return Double(openT)
+                    }()
+
+                    let dragScale = 1.0 - backDragProgress * 0.20
+                    let finalScaleX = openScaleX * dragScale
+                    let finalScaleY = openScaleY * dragScale
+                    let finalOffsetX = openOffsetX + backDragTranslation.width * 0.58
+                    let finalOffsetY = openOffsetY + backDragTranslation.height * 0.25
+                    let finalCornerRadius = max(openCornerRadius, backDragProgress * 28.0)
+
+                    ZStack(alignment: .leading) {
+                        if let originPreview {
+                            ShortsOriginPreview(snapshot: originPreview)
                                 .frame(width: pageSize.width, height: pageSize.height)
-                        } else if let errorMessage = controller.feedErrorMessage, controller.shorts.isEmpty {
-                            ContentUnavailableView {
-                                Label("Couldn't Load Shorts", systemImage: "play.square.stack")
-                            } description: {
-                                Text(errorMessage)
-                            } actions: {
-                                Button("Retry") {
-                                    controller.startInitialLoad(mainPlayer: player, store: store, neuro: neuro)
-                                }
-                                .glowGlassProminentButtonStyle()
-                            }
-                            .foregroundStyle(.white)
-                            .frame(width: pageSize.width, height: pageSize.height)
-                        } else if controller.shorts.isEmpty {
-                            VStack(spacing: 12) {
-                                Image(systemName: "play.square.stack")
-                                    .font(.largeTitle)
-                                    .foregroundStyle(.white.opacity(0.7))
-                                Text("No Shorts loaded yet")
-                                    .font(.headline)
-                                    .foregroundStyle(.white)
-                                Button("Load Shorts") {
-                                    controller.startInitialLoad(mainPlayer: player, store: store, neuro: neuro)
-                                }
-                                .glowGlassProminentButtonStyle()
-                            }
-                            .frame(width: pageSize.width, height: pageSize.height)
-                        } else {
-                            pager(pageSize: pageSize, topInset: topInset, bottomInset: bottomInset)
-                        }
-
-                        // Pinned top header aligned safely below status bar / Dynamic Island
-                        if !controller.isImmersiveFullscreen {
-                        HStack(spacing: 10) {
-                            Button {
-                                if isOverlayMode {
-                                    onDismissOverlay?()
-                                } else {
-                                    controller.stop()
-                                    player.returnFromShortsTick += 1
-                                }
-                            } label: {
-                                Image(systemName: "chevron.left")
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 36, height: 36)
-                            }
-                            .buttonStyle(.plain)
-                            .background(Color.black.opacity(0.45), in: Circle())
-                            .accessibilityLabel("Back")
-
-                            Text("Shorts")
-                                .font(.title3.weight(.heavy))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            if store.isIncognito {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "eyeglasses")
-                                        .font(.system(size: 10, weight: .bold))
-                                    Text("Incognito")
-                                        .font(.caption2.weight(.bold))
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.black.opacity(0.55), in: Capsule())
-                            }
-                            Spacer(minLength: 8)
-                            Button {
-                                controller.refresh(mainPlayer: player, store: store, neuro: neuro)
-                            } label: {
-                                Group {
-                                    if controller.isFeedLoading {
-                                        ProgressView()
-                                            .tint(.white)
-                                            .scaleEffect(0.8)
-                                    } else {
-                                        Image(systemName: "arrow.clockwise")
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.white)
-                                    }
-                                }
-                                .frame(width: 36, height: 36)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(controller.isFeedLoading)
-                            .background(Color.black.opacity(0.45), in: Circle())
-                            .accessibilityLabel("Refresh Shorts")
-
-                            Button {
-                                GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                                controller.toggleMute()
-                            } label: {
-                                Image(systemName: controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 36, height: 36)
-                            }
-                            .buttonStyle(.plain)
-                            .background(Color.black.opacity(0.45), in: Circle())
-                            .accessibilityLabel(controller.isMuted ? "Unmute Shorts" : "Mute Shorts")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, max(topInset, 20) + 6)
-                        .frame(width: pageSize.width)
-                        .transition(.opacity)
-                        }
-
-                        // Self-hiding diagnostic line: disappears completely once video renders!
-                        if controller.shorts.isEmpty || (!controller.isVideoReady && !controller.isVideoLoading) {
-                            Text("n=\(controller.shorts.count) tab=\(isTabSelected ? 1 : 0) t=\(controller.lastTrace) v=\(controller.isVideoReady ? "ok" : "wait") \(controller.activeStreamKey)")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.black.opacity(0.65), in: Capsule())
-                                .padding(.top, max(topInset, 20) + 50)
+                                .accessibilityHidden(true)
+                                .allowsHitTesting(false)
+                            Color.black
+                                .opacity(Double(openT) * (1 - Double(backDragProgress) * 0.85))
                                 .allowsHitTesting(false)
                         }
+
+                        if (isBackGestureActive || backDragProgress > 0.02) && !isClosingToOrigin {
+                            predictiveBackIndicator
+                        }
+
+                        shortsCardStage(
+                            pageSize: pageSize,
+                            topInset: topInset,
+                            bottomInset: bottomInset
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: finalCornerRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: finalCornerRadius, style: .continuous)
+                                .stroke(Color.white.opacity(isBackGestureActive ? 0.22 : 0.0), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        )
+                        .shadow(color: Color.black.opacity(isBackGestureActive ? 0.45 : 0.0), radius: 18, x: 0, y: 8)
+                        .scaleEffect(x: finalScaleX, y: finalScaleY)
+                        .offset(x: finalOffsetX, y: finalOffsetY)
+                        .opacity(openOpacity)
                     }
                     .frame(width: pageSize.width, height: pageSize.height)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 12, coordinateSpace: .local)
+                            .updating($isBackTouchActive) { _, state, _ in
+                                state = true
+                            }
+                            .onChanged { value in
+                                guard !isOverlayMode, !isClosingToOrigin else { return }
+                                if !isBackGestureActive {
+                                    let startsAtLeftEdge = value.startLocation.x < 48
+                                    let dx = value.translation.width
+                                    let dy = value.translation.height
+                                    let isRightward = dx > 10 && abs(dx) > abs(dy) * 1.15
+                                    guard startsAtLeftEdge, isRightward, dragOffset == 0 else { return }
+                                    isBackGestureActive = true
+                                    if transitionProgress < 1.0 {
+                                        transitionProgress = 1.0
+                                    }
+                                }
+
+                                let dx = max(0, value.translation.width)
+                                let progress = max(0, min(1, dx / max(1, pageSize.width * 0.52)))
+                                backDragTranslation = CGSize(width: dx, height: value.translation.height * 0.45)
+                                backDragProgress = progress
+
+                                let crossed = dx > pageSize.width * 0.24
+                                if crossed != didCrossBackThreshold {
+                                    didCrossBackThreshold = crossed
+                                    GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                                }
+                            }
+                            .onEnded { value in
+                                guard isBackGestureActive else { return }
+                                let dx = value.translation.width
+                                let predictedDx = value.predictedEndTranslation.width
+                                let shouldCommit = dx > pageSize.width * 0.24 || (predictedDx > pageSize.width * 0.42 && dx > 36)
+                                if shouldCommit {
+                                    commitBackToOrigin(pageSize: pageSize)
+                                } else {
+                                    cancelBackGesture()
+                                }
+                            }
+                    )
+                    .onChange(of: isBackTouchActive) { _, active in
+                        // Recover cleanly if iOS cancels the touch sequence without calling onEnded.
+                        if !active && isBackGestureActive && !isClosingToOrigin {
+                            cancelBackGesture()
+                        }
+                    }
                 }
             }
             .ignoresSafeArea()
             .onAppear {
                 if isTabSelected {
                     controller.activateTab(player: player, store: store, neuro: neuro)
+                    triggerOpeningAnimation()
                 }
             }
             .onChange(of: isTabSelected, initial: true) { _, selected in
                 if selected {
                     controller.activateTab(player: player, store: store, neuro: neuro)
-                } else if !controller.isPiPActive {
-                    controller.stop()
+                    triggerOpeningAnimation()
+                } else {
+                    resetTransitionState()
+                    if !controller.isPiPActive {
+                        controller.stop()
+                    }
+                }
+            }
+            .onChange(of: openingToken) { _, _ in
+                if isTabSelected {
+                    triggerOpeningAnimation()
                 }
             }
             .onChange(of: store.profileRevision) { _, _ in
@@ -784,20 +841,246 @@ struct ShortsView: View {
                 }
             }
             .onDisappear {
+                resetTransitionState()
                 if !isOverlayMode && !controller.isPiPActive {
                     controller.stop()
                 }
             }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 16)
-                    .onEnded { value in
-                        guard !isOverlayMode else { return }
-                        if value.startLocation.x < 36 && value.translation.width > 75 && abs(value.translation.width) > abs(value.translation.height) * 1.3 {
-                            controller.stop()
-                            player.returnFromShortsTick += 1
-                        }
+    }
+
+    private var predictiveBackIndicator: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.backward")
+                .font(.system(size: didCrossBackThreshold ? 16 : 14, weight: .bold))
+            if backDragProgress > 0.12 {
+                Text(returnTabLabel)
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
+            }
+        }
+        .foregroundStyle(didCrossBackThreshold ? Color.black : Color.white)
+        .padding(.horizontal, didCrossBackThreshold ? 14 : 11)
+        .padding(.vertical, 10)
+        .background(
+            didCrossBackThreshold ? Color.white : Color.black.opacity(0.68),
+            in: Capsule()
+        )
+        .scaleEffect(didCrossBackThreshold ? 1.0 : (0.82 + backDragProgress * 0.18))
+        .opacity(min(1.0, Double(backDragProgress) * 2.2))
+        .padding(.leading, 16)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: didCrossBackThreshold)
+        .allowsHitTesting(false)
+    }
+
+    private func shortsCardStage(pageSize: CGSize, topInset: CGFloat, bottomInset: CGFloat) -> some View {
+        ZStack(alignment: .top) {
+            Color.black
+
+            if controller.isFeedLoading && controller.shorts.isEmpty {
+                ProgressView("Loading Shorts…")
+                    .tint(.white)
+                    .foregroundStyle(.white)
+                    .frame(width: pageSize.width, height: pageSize.height)
+            } else if let errorMessage = controller.feedErrorMessage, controller.shorts.isEmpty {
+                ContentUnavailableView {
+                    Label("Couldn't Load Shorts", systemImage: "play.square.stack")
+                } description: {
+                    Text(errorMessage)
+                } actions: {
+                    Button("Retry") {
+                        controller.startInitialLoad(mainPlayer: player, store: store, neuro: neuro)
                     }
-            )
+                    .glowGlassProminentButtonStyle()
+                }
+                .foregroundStyle(.white)
+                .frame(width: pageSize.width, height: pageSize.height)
+            } else if controller.shorts.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "play.square.stack")
+                        .font(.largeTitle)
+                        .foregroundStyle(.white.opacity(0.7))
+                    Text("No Shorts loaded yet")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Button("Load Shorts") {
+                        controller.startInitialLoad(mainPlayer: player, store: store, neuro: neuro)
+                    }
+                    .glowGlassProminentButtonStyle()
+                }
+                .frame(width: pageSize.width, height: pageSize.height)
+            } else {
+                pager(pageSize: pageSize, topInset: topInset, bottomInset: bottomInset)
+            }
+
+            // Pinned top header aligned safely below status bar / Dynamic Island
+            if !controller.isImmersiveFullscreen {
+                HStack(spacing: 10) {
+                    Button {
+                        if isOverlayMode {
+                            onDismissOverlay?()
+                        } else {
+                            commitBackToOrigin(pageSize: pageSize)
+                        }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .background(Color.black.opacity(0.45), in: Circle())
+                    .accessibilityLabel("Back")
+
+                    Text("Shorts")
+                        .font(.title3.weight(.heavy))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if store.isIncognito {
+                        HStack(spacing: 4) {
+                            Image(systemName: "eyeglasses")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("Incognito")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.55), in: Capsule())
+                    }
+                    Spacer(minLength: 8)
+                    Button {
+                        controller.refresh(mainPlayer: player, store: store, neuro: neuro)
+                    } label: {
+                        Group {
+                            if controller.isFeedLoading {
+                                ProgressView()
+                                    .tint(.white)
+                                    .scaleEffect(0.8)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.isFeedLoading)
+                    .background(Color.black.opacity(0.45), in: Circle())
+                    .accessibilityLabel("Refresh Shorts")
+
+                    Button {
+                        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                        controller.toggleMute()
+                    } label: {
+                        Image(systemName: controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .background(Color.black.opacity(0.45), in: Circle())
+                    .accessibilityLabel(controller.isMuted ? "Unmute Shorts" : "Mute Shorts")
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, max(topInset, 20) + 6)
+                .frame(width: pageSize.width)
+                .transition(.opacity)
+            }
+
+            // Self-hiding diagnostic line: disappears completely once video renders!
+            if controller.shorts.isEmpty || (!controller.isVideoReady && !controller.isVideoLoading) {
+                Text("n=\(controller.shorts.count) tab=\(isTabSelected ? 1 : 0) t=\(controller.lastTrace) v=\(controller.isVideoReady ? "ok" : "wait") \(controller.activeStreamKey)")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.65), in: Capsule())
+                    .padding(.top, max(topInset, 20) + 50)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(width: pageSize.width, height: pageSize.height)
+    }
+
+    private func triggerOpeningAnimation() {
+        guard lastHandledOpeningToken != openingToken else { return }
+        lastHandledOpeningToken = openingToken
+        closeTask?.cancel()
+        closeTask = nil
+        isClosingToOrigin = false
+        isBackGestureActive = false
+        backDragTranslation = .zero
+        backDragProgress = 0
+        didCrossBackThreshold = false
+
+        if reduceMotion {
+            transitionProgress = 1.0
+            return
+        }
+
+        transitionProgress = 0.0
+        let targetToken = openingToken
+        DispatchQueue.main.async {
+            guard isTabSelected, !isClosingToOrigin, lastHandledOpeningToken == targetToken else { return }
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                transitionProgress = 1.0
+            }
+        }
+    }
+
+    private func cancelBackGesture() {
+        isBackGestureActive = false
+        didCrossBackThreshold = false
+        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+            backDragTranslation = .zero
+            backDragProgress = 0
+        }
+    }
+
+    private func commitBackToOrigin(pageSize: CGSize) {
+        guard !isClosingToOrigin else { return }
+        isClosingToOrigin = true
+        isBackGestureActive = false
+        didCrossBackThreshold = false
+        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+        controller.pause()
+        controller.isImmersiveFullscreen = false
+
+        if reduceMotion {
+            controller.stop()
+            player.returnFromShortsTick += 1
+            isClosingToOrigin = false
+            transitionProgress = 1.0
+            return
+        }
+
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
+            backDragTranslation = .zero
+            backDragProgress = 0
+            transitionProgress = 0.0
+        }
+
+        closeTask?.cancel()
+        closeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 190_000_000)
+            guard !Task.isCancelled, isClosingToOrigin else { return }
+            controller.stop()
+            player.returnFromShortsTick += 1
+            isClosingToOrigin = false
+            transitionProgress = 1.0
+        }
+    }
+
+    private func resetTransitionState() {
+        closeTask?.cancel()
+        closeTask = nil
+        isClosingToOrigin = false
+        isBackGestureActive = false
+        backDragTranslation = .zero
+        backDragProgress = 0
+        didCrossBackThreshold = false
+        transitionProgress = 1.0
     }
 
     /// Renders only [previous, current, next] at explicit offsets so the active Short
@@ -815,6 +1098,7 @@ struct ShortsView: View {
                     short: item,
                     isActive: idx == current && isTabSelected,
                     controller: controller,
+                    openingToken: openingToken,
                     viewportSize: pageSize,
                     topInset: topInset,
                     bottomInset: bottomInset,
@@ -838,12 +1122,15 @@ struct ShortsView: View {
         .gesture(
             DragGesture(minimumDistance: 16)
                 .updating($dragOffset) { value, state, _ in
+                    guard !isBackGestureActive, !isClosingToOrigin else { return }
                     let dy = value.translation.height
+                    guard value.startLocation.x >= 48 || abs(dy) > abs(value.translation.width) * 1.25 else { return }
                     guard abs(dy) > abs(value.translation.width) else { return }
                     let atBoundary = (current == 0 && dy > 0) || (current == controller.shorts.count - 1 && dy < 0)
                     state = min(pageSize.height, max(-pageSize.height, dy)) * (atBoundary ? 0.18 : 1)
                 }
                 .onEnded { value in
+                    guard !isBackGestureActive, !isClosingToOrigin else { return }
                     let distance = value.predictedEndTranslation.height
                     guard abs(distance) > abs(value.predictedEndTranslation.width) else { return }
                     var target = current
@@ -864,6 +1151,7 @@ private struct ShortCardView: View {
     let short: VideoItem
     let isActive: Bool
     @ObservedObject var controller: ShortsFeedController
+    let openingToken: UUID
     let viewportSize: CGSize
     let topInset: CGFloat
     let bottomInset: CGFloat
@@ -1288,6 +1576,16 @@ private struct ShortCardView: View {
                             Button("Done") { showChannelSheet = false }
                         }
                     }
+            }
+        }
+        .onChange(of: openingToken) { _, _ in
+            if showChannelSheet {
+                showChannelSheet = false
+            }
+        }
+        .onChange(of: controller.activeShortID) { _, _ in
+            if showChannelSheet {
+                showChannelSheet = false
             }
         }
     }

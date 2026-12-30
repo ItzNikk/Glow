@@ -96,7 +96,8 @@ private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
         }
 
         func enableGestures() {
-            guard let nav = navigationController else { return }
+            guard let nav = navigationController, nav.viewControllers.count > 1,
+                  nav.transitionCoordinator == nil else { return }
             nav.interactivePopGestureRecognizer?.isEnabled = true
             nav.interactivePopGestureRecognizer?.delegate = nil
             if #available(iOS 26.0, *) {

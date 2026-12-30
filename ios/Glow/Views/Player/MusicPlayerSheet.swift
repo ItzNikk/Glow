@@ -73,9 +73,15 @@ struct MusicPlayerSheet: View {
                     .font(.title2.bold())
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
-                if let track = player.currentVideo, !track.channelId.isEmpty {
+                if let track = player.currentVideo,
+                   !track.channelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     NavigationLink {
-                        ChannelView(channelId: track.channelId, fallbackName: track.channelName)
+                        MusicArtistView(
+                            artistId: track.channelId,
+                            fallbackName: track.channelName,
+                            fallbackAvatarURL: track.channelAvatarURL,
+                            returnToPlayer: true
+                        )
                     } label: {
                         Label(track.channelName, systemImage: "person.crop.circle")
                             .font(.subheadline).lineLimit(1)
@@ -109,7 +115,7 @@ struct MusicPlayerSheet: View {
                 HStack {
                     Text(GlowFormat.duration(isScrubbing ? scrubValue : player.currentTime))
                     Spacer()
-                    Text(player.duration > 0 ? GlowFormat.duration(player.duration) : "?:??")
+                    Text(player.duration > 0 ? GlowFormat.duration(player.duration.rounded()) : "--:--")
                 }
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)

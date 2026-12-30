@@ -539,6 +539,190 @@ actor InnerTubeService {
         return artists
     }
 
+    struct MusicArtistPage {
+        let info: ChannelInfo
+        let songs: [VideoItem]
+    }
+
+    func fetchMusicArtist(
+        artistId: String,
+        fallbackName: String = "",
+        fallbackAvatarURL: String = ""
+    ) async throws -> MusicArtistPage {
+        let _ = await ensureVisitorData()
+        let cleanId = artistId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanFallbackName = fallbackName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanFallbackAvatar = fallbackAvatarURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var resolvedId = cleanId
+        var resolvedName = cleanFallbackName
+        var resolvedAvatar = cleanFallbackAvatar
+        var resolvedBanner = ""
+        var resolvedSubscribers = ""
+        var resolvedDescription = ""
+        var songs: [VideoItem] = []
+
+        // Primary: YouTube Music artist browse endpoint (`WEB_REMIX`).
+        if !cleanId.isEmpty {
+            let client = YouTubeClientConfig.webRemix
+            let body: [String: Any] = [
+                "context": client.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
+                "browseId": cleanId
+            ]
+            if let json = try? await postJSON(
+                urlString: YouTubeClientConfig.apiYouTubeMusic + "browse",
+                client: client,
+                origin: YouTubeClientConfig.originYouTubeMusic,
+                body: body
+            ) {
+                let header = (InnerTubeParsers.firstNode(in: json, path: ["header", "musicImmersiveHeaderRenderer"]) as? [String: Any])
+                    ?? (InnerTubeParsers.firstNode(in: json, path: ["header", "musicVisualHeaderRenderer"]) as? [String: Any])
+                    ?? (InnerTubeParsers.firstNode(in: json, path: ["header", "musicHeaderRenderer"]) as? [String: Any])
+                if let header {
+                    let headerTitle = InnerTubeParsers.text(from: header["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !headerTitle.isEmpty { resolvedName = headerTitle }
+
+                    let headerDesc = InnerTubeParsers.text(from: header["description"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !headerDesc.isEmpty { resolvedDescription = headerDesc }
+
+                    let thumbNode = InnerTubeParsers.firstNode(in: header, path: ["thumbnail", "musicThumbnailRenderer", "thumbnail"])
+                        ?? header["thumbnail"]
+                    let headerThumb = InnerTubeParsers.bestThumbnail(from: thumbNode)
+                    if !headerThumb.isEmpty {
+                        resolvedBanner = headerThumb
+                        if resolvedAvatar.isEmpty { resolvedAvatar = headerThumb }
+                    }
+
+                    let fgThumb = InnerTubeParsers.bestThumbnail(
+                        from: InnerTubeParsers.firstNode(in: header, path: ["foregroundThumbnail", "musicThumbnailRenderer", "thumbnail"])
+                    )
+                    if !fgThumb.isEmpty { resolvedAvatar = fgThumb }
+
+                    let subText = InnerTubeParsers.text(
+                        from: InnerTubeParsers.firstNode(in: header, path: ["subscriptionButton", "subscribeButtonRenderer", "subscriberCountText"])
+                    )
+                    if !subText.isEmpty {
+                        resolvedSubscribers = subText
+                    } else {
+                        let longSub = InnerTubeParsers.text(
+                            from: InnerTubeParsers.firstNode(in: header, path: ["subscriptionButton", "subscribeButtonRenderer", "longSubscriberCountText"])
+                        )
+                        if !longSub.isEmpty { resolvedSubscribers = longSub }
+                    }
+                }
+
+                if let micro = InnerTubeParsers.firstNode(in: json, path: ["microformat", "microformatDataRenderer"]) as? [String: Any] {
+                    if resolvedName.isEmpty, let title = micro["title"] as? String {
+                        resolvedName = title.replacingOccurrences(of: " - YouTube Music", with: "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if resolvedDescription.isEmpty, let desc = micro["description"] as? String {
+                        resolvedDescription = desc
+                    }
+                    if resolvedAvatar.isEmpty {
+                        resolvedAvatar = InnerTubeParsers.bestThumbnail(from: micro["thumbnail"])
+                    }
+                }
+
+                // Prefer the "Songs" shelf and follow its "Show all" browseEndpoint when available.
+                var shelfSongs: [VideoItem] = []
+                var showAllEndpoint: (browseId: String, params: String?)?
+                for (_, shelf) in InnerTubeParsers.collectObjects(in: json["contents"] ?? json, matching: ["musicShelfRenderer"], limit: 12) {
+                    let shelfTitle = InnerTubeParsers.text(from: shelf["title"]).lowercased()
+                    let items = (shelf["contents"] as? [[String: Any]] ?? [])
+                        .compactMap { $0["musicResponsiveListItemRenderer"] as? [String: Any] }
+                        .compactMap { InnerTubeParsers.parseMusicListItem($0) }
+                    if shelfTitle.contains("song") || shelfTitle.isEmpty {
+                        shelfSongs.append(contentsOf: items)
+                        if showAllEndpoint == nil,
+                           let browseId = InnerTubeParsers.firstString(in: shelf, path: ["bottomEndpoint", "browseEndpoint", "browseId"]),
+                           !browseId.isEmpty {
+                            let params = InnerTubeParsers.firstString(in: shelf, path: ["bottomEndpoint", "browseEndpoint", "params"])
+                            showAllEndpoint = (browseId, params)
+                        }
+                    }
+                }
+
+                if let endpoint = showAllEndpoint {
+                    var allSongsBody: [String: Any] = [
+                        "context": client.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
+                        "browseId": endpoint.browseId
+                    ]
+                    if let params = endpoint.params, !params.isEmpty {
+                        allSongsBody["params"] = params
+                    }
+                    if let allSongsJSON = try? await postJSON(
+                        urlString: YouTubeClientConfig.apiYouTubeMusic + "browse",
+                        client: client,
+                        origin: YouTubeClientConfig.originYouTubeMusic,
+                        body: allSongsBody
+                    ) {
+                        let expanded = InnerTubeParsers.parseVideos(from: allSongsJSON, isMusic: true)
+                        if !expanded.isEmpty {
+                            shelfSongs = expanded
+                        }
+                    }
+                }
+
+                if shelfSongs.isEmpty {
+                    shelfSongs = InnerTubeParsers.musicShelves(from: json).flatMap(\.items).filter {
+                        $0.channelId == cleanId || $0.channelName.localizedCaseInsensitiveContains(resolvedName)
+                    }
+                }
+                songs = shelfSongs
+            }
+            try Task.checkCancellation()
+        }
+
+        // Fallback: if browse yielded no songs (or no artistId was supplied), search YouTube Music.
+        if songs.isEmpty && !resolvedName.isEmpty {
+            if resolvedId.isEmpty {
+                let matchedArtists = await searchMusicArtists(query: resolvedName)
+                if let exact = matchedArtists.first(where: { $0.name.caseInsensitiveCompare(resolvedName) == .orderedSame }) {
+                    resolvedId = exact.id
+                    if resolvedAvatar.isEmpty { resolvedAvatar = exact.avatarURL }
+                }
+                try Task.checkCancellation()
+            }
+
+            let queries = ["\(resolvedName) songs", resolvedName]
+            for q in queries {
+                guard songs.isEmpty else { break }
+                if let bundle = try? await search(query: q, filter: .music) {
+                    let candidates = bundle.videos.filter { !$0.isLive && !$0.isShort }
+                    let matching = candidates.filter {
+                        (!resolvedId.isEmpty && $0.channelId == resolvedId)
+                            || $0.channelName.localizedCaseInsensitiveContains(resolvedName)
+                    }
+                    songs = matching
+                }
+                try Task.checkCancellation()
+            }
+        }
+
+        var seen = Set<String>()
+        let normalizedSongs = songs.compactMap { item -> VideoItem? in
+            guard item.id.count == 11, seen.insert(item.id).inserted else { return nil }
+            var copy = item
+            copy.isMusic = true
+            if copy.channelId.isEmpty { copy.channelId = resolvedId }
+            if copy.channelName.isEmpty { copy.channelName = resolvedName }
+            if copy.channelAvatarURL.isEmpty { copy.channelAvatarURL = resolvedAvatar }
+            return copy
+        }
+
+        let info = ChannelInfo(
+            id: resolvedId,
+            name: resolvedName.isEmpty ? "Artist" : resolvedName,
+            handle: "",
+            avatarURL: resolvedAvatar,
+            bannerURL: resolvedBanner,
+            subscriberCountText: resolvedSubscribers,
+            descriptionText: resolvedDescription
+        )
+        return MusicArtistPage(info: info, songs: normalizedSongs)
+    }
+
     func search(query: String, filter: SearchFilter = .all) async throws -> SearchResultsBundle {
         let page = try await fetchSearchPage(query: query, filter: filter, continuation: nil)
         return page.bundle
@@ -1206,6 +1390,25 @@ actor InnerTubeService {
         return nil
     }
 
+    private static func streamLength(details: [String: Any]?, streamingData: [String: Any]) -> Int {
+        func number(_ value: Any?) -> Double? {
+            if let text = value as? String { return Double(text) }
+            return (value as? NSNumber)?.doubleValue
+        }
+        if let seconds = number(details?["lengthSeconds"]), seconds >= 1, seconds < Double(Int.max) {
+            return Int(seconds.rounded())
+        }
+        guard details?["isLiveContent"] as? Bool != true else { return 0 }
+        for key in ["adaptiveFormats", "formats"] {
+            for format in streamingData[key] as? [[String: Any]] ?? [] {
+                if let ms = number(format["approxDurationMs"]), ms >= 1000, ms < Double(Int.max) {
+                    return Int((ms / 1000).rounded())
+                }
+            }
+        }
+        return 0
+    }
+
     private func extractStreamResolution(
         from json: [String: Any],
         videoId: String,
@@ -1218,7 +1421,7 @@ actor InnerTubeService {
         let title = (details?["title"] as? String) ?? "Video"
         let author = (details?["author"] as? String) ?? ""
         let channelId = (details?["channelId"] as? String) ?? ""
-        let lengthSec = Int((details?["lengthSeconds"] as? String) ?? "0") ?? 0
+        let lengthSec = Self.streamLength(details: details, streamingData: streamingData)
         let viewCount = Int64((details?["viewCount"] as? String) ?? "0") ?? 0
         let isLive = (details?["isLive"] as? Bool) ?? (lengthSec == 0 && details?["isLiveContent"] as? Bool == true)
         let desc = (details?["shortDescription"] as? String) ?? ""
@@ -1379,7 +1582,7 @@ actor InnerTubeService {
                 let title = (details?["title"] as? String) ?? "Video"
                 let author = (details?["author"] as? String) ?? ""
                 let channelId = (details?["channelId"] as? String) ?? ""
-                let lengthSec = Int((details?["lengthSeconds"] as? String) ?? "0") ?? 0
+                let lengthSec = Self.streamLength(details: details, streamingData: streamingData)
                 let viewCount = Int64((details?["viewCount"] as? String) ?? "0") ?? 0
                 let isLive = (details?["isLive"] as? Bool) ?? (lengthSec == 0 && details?["isLiveContent"] as? Bool == true)
                 let desc = (details?["shortDescription"] as? String) ?? ""

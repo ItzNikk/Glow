@@ -199,7 +199,7 @@ final class GlowPlayerManager: ObservableObject {
                 isMusic: isMusic
             )
             playVideo(stub, openPlayer: true, startFromBeginning: startSeconds != nil)
-            if let startSeconds, startSeconds > 0 {
+            if !isMusic, let startSeconds, startSeconds > 0 {
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
                     if self.currentVideo?.id == id {
@@ -239,7 +239,7 @@ final class GlowPlayerManager: ObservableObject {
     }
 
     func playVideo(_ video: VideoItem, openPlayer: Bool = true, queue newQueue: [VideoItem]? = nil, startFromBeginning: Bool = false, forceVideoPlayer: Bool = false) {
-        if video.isShort && openPlayer && !forceVideoPlayer {
+        if video.isShort && !video.isMusic && openPlayer && !forceVideoPlayer {
             openShort(video, inQueue: newQueue ?? [video])
             return
         }
@@ -292,7 +292,7 @@ final class GlowPlayerManager: ObservableObject {
 
     private func resolveResumeBehavior(for videoId: String, isLive: Bool, startFromBeginning: Bool) -> Double {
         dismissResumePrompt()
-        guard !isLive, !startFromBeginning else { return 0 }
+        guard currentVideo?.isMusic != true, !isLive, !startFromBeginning else { return 0 }
         let saved = LocalStore.shared.resumePosition(for: videoId)
         guard saved >= 10 else { return 0 }
 
@@ -401,6 +401,13 @@ final class GlowPlayerManager: ObservableObject {
 
         evaluateSwitchOutcome()
         saveCurrentProgress()
+        // Detach the old timeline before resolving another song on the same player.
+        if prepared == nil && (video.isMusic || currentVideo?.isMusic == true) {
+            statusObservation?.invalidate()
+            windowObservation?.invalidate()
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+        }
         dismissResumePrompt()
         neuroWatchVideoID = video.id
         neuroWatchHighestTier = 0
@@ -456,6 +463,9 @@ final class GlowPlayerManager: ObservableObject {
             observePlayerState(player)
             configureBackgroundPlaybackPolicy(on: player)
             currentResolution = prepared.resolution
+            if let seconds = prepared.resolution?.durationSeconds, seconds > 0 {
+                duration = Double(seconds)
+            }
             selectedQuality = prepared.resolution?.audioOptions.first
             sponsorSegments = prepared.segments
             let elapsed = player.currentTime().seconds
@@ -526,7 +536,7 @@ final class GlowPlayerManager: ObservableObject {
                 updatedVideo.durationSeconds = resolution.durationSeconds
             }
             currentVideo = updatedVideo
-            isLiveStream = resolution.isLive || video.isLive
+            isLiveStream = resolution.isLive || (video.isLive && !video.isMusic)
             duration = Double(updatedVideo.durationSeconds)
 
             let picked: StreamOption?
@@ -1426,6 +1436,7 @@ final class GlowPlayerManager: ObservableObject {
             guard action != .disabled, action != .ignore else { continue }
             guard time >= seg.startSeconds && time < seg.endSeconds else { continue }
 
+            if currentVideo?.isMusic == true && seg.startSeconds <= 0.5 && action == .skip { continue }
             if action == .skip && !skippedSegmentIDs.contains(seg.id) {
                 skippedSegmentIDs.insert(seg.id)
                 seek(to: seg.endSeconds + 0.1)
@@ -1479,7 +1490,7 @@ final class GlowPlayerManager: ObservableObject {
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak observed = player] time in
             Task { @MainActor in
                 guard let self, self.player === observed, !self.isLoading else { return }
-                let secs = time.seconds
+                let secs = self.player.currentItem?.currentTime().seconds ?? time.seconds
                 guard secs.isFinite else { return }
                 let skipStartupZeroTick = self.isLiveStream
                     && !self.hasUserSeekedInCurrentLive
@@ -1504,13 +1515,21 @@ final class GlowPlayerManager: ObservableObject {
                     }
                 }
 
+                if self.isPlaying, self.currentVideo?.isMusic == true, !self.isLiveStream,
+                   self.activeSeekTarget == nil, let item = self.player.currentItem,
+                   let seconds = self.currentResolution?.durationSeconds, seconds > 0,
+                   !item.duration.isNumeric, secs >= Double(seconds) {
+                    self.player.pause()
+                    await self.finishPlayback(of: item)
+                    return
+                }
                 if self.isPlaying, self.currentVideo?.isMusic == true, !self.isLoading, !self.isLiveStream,
                    self.duration > 0, self.duration - secs <= 30, !self.radioAttempted {
                     self.extendMusicQueue()
                     self.radioAttempted = self.radioTask != nil
                 }
-                if let next = self.nextForCrossfade, let length = self.player.currentItem?.duration.seconds,
-                   length.isFinite, length > Double(self.crossfadeSeconds * 2) {
+                let length = self.duration
+                if let next = self.nextForCrossfade, length > Double(self.crossfadeSeconds * 2) {
                     self.crossfade.update(source: self.player, next: next, remaining: length - secs,
                                           seconds: Double(self.crossfadeSeconds))
                 }
@@ -1537,9 +1556,18 @@ final class GlowPlayerManager: ObservableObject {
     }
 
     private func refreshDuration(_ item: AVPlayerItem) {
-        let length = item.duration.seconds
-        guard length.isFinite, length > 0, abs(length - duration) > 0.01 else { return }
-        duration = length
+        let measured = item.duration.seconds
+        guard measured.isFinite, measured > 0 else { return }
+        if currentVideo?.isMusic == true, let seconds = currentResolution?.durationSeconds,
+           seconds > 0, abs(measured - Double(seconds)) > 2 {
+            // A partial or unbounded media timeline must not replace the song runtime.
+            if measured > Double(seconds) + 2 && !item.forwardPlaybackEndTime.isNumeric {
+                item.forwardPlaybackEndTime = CMTime(seconds: Double(seconds), preferredTimescale: 600)
+            }
+            return
+        }
+        guard abs(measured - duration) > 0.01 else { return }
+        duration = measured
         updateNowPlayingPlaybackState()
     }
 

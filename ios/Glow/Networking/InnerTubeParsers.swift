@@ -435,6 +435,20 @@ enum InnerTubeParsers {
         return shelves
     }
 
+    private static func musicRuntime(in node: Any?) -> Int {
+        let runs = (node as? [String: Any])?["runs"] as? [[String: Any]] ?? []
+        let values = runs.compactMap { $0["text"] as? String } + [text(from: node)]
+        for value in values.reversed() {
+            for token in value.split(whereSeparator: { $0.isWhitespace }) {
+                let parts = token.split(separator: ":", omittingEmptySubsequences: false)
+                guard (2...3).contains(parts.count), parts.allSatisfy({ !$0.isEmpty && $0.count <= 3 && $0.allSatisfy(\.isNumber) }),
+                      parts.dropFirst().allSatisfy({ $0.count == 2 && (Int($0) ?? 60) < 60 }) else { continue }
+                return GlowFormat.parseDuration(String(token))
+            }
+        }
+        return 0
+    }
+
     static func parseMusicListItem(_ obj: [String: Any]) -> VideoItem? {
         let videoId = firstString(in: obj, path: ["playlistItemData", "videoId"])
             ?? firstString(in: obj, path: ["overlay", "musicItemThumbnailOverlayRenderer", "content", "musicPlayButtonRenderer", "playNavigationEndpoint", "watchEndpoint", "videoId"])
@@ -446,46 +460,26 @@ enum InnerTubeParsers {
 
         var artist = ""
         var channelId = ""
-        var durationSeconds = 0
-        var durationText = ""
-
-        if flexCols.count > 1 {
-            let subNode = firstNode(in: flexCols[1], path: ["musicResponsiveListItemFlexColumnRenderer", "text"])
-            if let runs = (subNode as? [String: Any])?["runs"] as? [[String: Any]] {
-                for run in runs {
-                    let t = (run["text"] as? String ?? "").trimmingCharacters(in: .whitespaces)
-                    if t.isEmpty || t == "•" || t == "·" || t == "&" { continue }
-                    if artist.isEmpty && !t.lowercased().contains("plays") && !t.lowercased().contains("views") && GlowFormat.parseDuration(t) == 0 {
-                        artist = t
-                        channelId = firstString(in: run, path: ["navigationEndpoint", "browseEndpoint", "browseId"]) ?? ""
-                    } else if t.contains(":") && GlowFormat.parseDuration(t) > 0 {
-                        durationText = t
-                        durationSeconds = GlowFormat.parseDuration(t)
-                    }
-                }
-            } else {
+        let fixed = obj["fixedColumns"] as? [[String: Any]] ?? []
+        let runtimeNodes = fixed.compactMap { firstNode(in: $0, path: ["musicResponsiveListItemFixedColumnRenderer", "text"]) }
+        let metadata = flexCols.dropFirst().compactMap { firstNode(in: $0, path: ["musicResponsiveListItemFlexColumnRenderer", "text"]) }
+        let durationSeconds = (runtimeNodes + Array(metadata.reversed()))
+            .lazy.map { musicRuntime(in: $0) }
+            .first { $0 > 0 } ?? 0
+        if let subNode = metadata.first {
+            let runs = (subNode as? [String: Any])?["runs"] as? [[String: Any]] ?? []
+            if let linked = runs.first(where: {
+                firstString(in: $0, path: ["navigationEndpoint", "browseEndpoint", "browseId"])?.hasPrefix("UC") == true
+            }) {
+                artist = linked["text"] as? String ?? ""
+                channelId = firstString(in: linked, path: ["navigationEndpoint", "browseEndpoint", "browseId"]) ?? ""
+            } else if let name = runs.compactMap({ $0["text"] as? String }).first(where: {
+                !$0.trimmingCharacters(in: .whitespaces).isEmpty && !$0.contains(":") && !$0.localizedCaseInsensitiveContains("plays")
+            }) {
+                artist = name
+            } else if runs.isEmpty {
                 artist = text(from: subNode)
             }
-        }
-
-        // Music search can put the runtime in a separate column after the album.
-        if durationSeconds == 0 {
-            for column in flexCols.dropFirst(2) {
-                let node = firstNode(in: column, path: ["musicResponsiveListItemFlexColumnRenderer", "text"])
-                let value = text(from: node).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard value.contains(":"), value.allSatisfy({ $0.isNumber || $0 == ":" }) else { continue }
-                durationSeconds = GlowFormat.parseDuration(value)
-                if durationSeconds > 0 {
-                    durationText = value
-                    break
-                }
-            }
-        }
-
-        if durationSeconds == 0, let fixedCols = obj["fixedColumns"] as? [[String: Any]], let first = fixedCols.first {
-            let dText = text(from: firstNode(in: first, path: ["musicResponsiveListItemFixedColumnRenderer", "text"]))
-            durationText = dText
-            durationSeconds = GlowFormat.parseDuration(dText)
         }
 
         let thumb = bestThumbnail(from: firstNode(in: obj, path: ["thumbnail", "musicThumbnailRenderer", "thumbnail"]), fallbackVideoId: videoId)
@@ -497,7 +491,6 @@ enum InnerTubeParsers {
             channelId: channelId,
             thumbnailURL: thumb,
             durationSeconds: durationSeconds,
-            durationText: durationText,
             isMusic: true
         )
     }
@@ -519,6 +512,7 @@ enum InnerTubeParsers {
             channelName: subtitle,
             channelId: firstString(in: artist, path: ["navigationEndpoint", "browseEndpoint", "browseId"]) ?? "",
             thumbnailURL: thumb,
+            durationSeconds: musicRuntime(in: obj["subtitle"]),
             isMusic: true
         )
     }

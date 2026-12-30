@@ -25,11 +25,11 @@ struct RootTabView: View {
     @State private var isUnlocked: Bool = true
     @State private var authError: String?
 
-    // YouTube-style hero card-to-fullscreen Shorts overlay state
-    @State private var showShortOverlay: Bool = false
-    @State private var shortOverlayExpanded: Bool = false
-    @State private var shortOverlaySourceFrame: CGRect? = nil
-    @State private var shortOverlayDragOffset: CGSize = .zero
+    // Shorts tab transition & return-to-origin tracking
+    @State private var shortsOriginPreview: UIView?
+    @State private var shortsOpeningSourceFrame: CGRect? = nil
+    @State private var shortsOpenedShortID: String? = nil
+    @State private var shortsOpeningToken: UUID = UUID()
 
     var body: some View {
         ZStack {
@@ -68,8 +68,12 @@ struct RootTabView: View {
                 selectedTab = target
                 previousTab = target == .shorts ? .home : target
                 if target == .shorts {
+                    shortsOpeningToken = UUID()
                     shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
                 }
+            }
+            if player.shouldOpenShortsTab || player.pendingShortID != nil {
+                handlePendingShortOpen()
             }
             if store.settings.faceIDLockEnabled {
                 isUnlocked = false
@@ -78,6 +82,7 @@ struct RootTabView: View {
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
+                shortsOriginPreview = nil
                 player.saveProgressNow()
                 if !store.settings.autoPiPEnabled && !shortsController.isPiPActive {
                     shortsController.stop()
@@ -93,21 +98,14 @@ struct RootTabView: View {
                 VideoSurfaceView.PlayerContainerUIView.stopForMusic(player.player)
             }
         }
-        .onChange(of: player.shouldOpenShortsTab) { _, shouldOpen in
+        .onChange(of: player.shouldOpenShortsTab, initial: true) { _, shouldOpen in
             if shouldOpen {
-                if selectedTab != .shorts {
-                    previousTab = selectedTab
-                }
-                player.pendingShortSourceFrame = nil
-                player.shouldOpenShortsTab = false
-                // Switch directly into the Shorts tab so the bottom navigation bar stays visible (just like YouTube).
-                shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
-                selectedTab = .shorts
+                handlePendingShortOpen()
             }
         }
         .onChange(of: player.pendingShortID) { _, newID in
-            if newID != nil && selectedTab == .shorts {
-                shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+            if newID != nil {
+                handlePendingShortOpen()
             }
         }
         .onChange(of: player.pendingDeepLinkRoute) { _, route in
@@ -124,20 +122,69 @@ struct RootTabView: View {
                 shortsController.stop()
             }
         }
-        .onChange(of: selectedTab) { _, newTab in
+        .onChange(of: selectedTab) { oldTab, newTab in
             if newTab == .shorts {
+                if oldTab != .shorts {
+                    previousTab = oldTab
+                }
                 shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
-            } else if !shortsController.isPiPActive {
-                shortsController.stop()
+            } else {
+                shortsOriginPreview = nil
+                shortsOpeningSourceFrame = nil
+                shortsOpenedShortID = nil
+                if !shortsController.isPiPActive {
+                    shortsController.stop()
+                }
             }
         }
         .onChange(of: player.returnFromShortsTick) { _, _ in
             if !shortsController.isPiPActive {
                 shortsController.stop()
             }
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
-                selectedTab = previousTab == .shorts ? .home : previousTab
+            shortsOriginPreview = nil
+            shortsOpeningSourceFrame = nil
+            shortsOpenedShortID = nil
+            let target = previousTab == .shorts ? .home : previousTab
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                selectedTab = target
             }
+        }
+    }
+
+    private func handlePendingShortOpen() {
+        guard player.shouldOpenShortsTab || player.pendingShortID != nil else { return }
+        let sourceFrame = player.pendingShortSourceFrame
+        let targetShortID = player.pendingShortID
+        player.pendingShortSourceFrame = nil
+        player.shouldOpenShortsTab = false
+
+        if selectedTab != .shorts {
+            previousTab = selectedTab
+        }
+        if selectedTab != .shorts, !reduceMotion {
+            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }
+            shortsOriginPreview = scene?.keyWindow?.snapshotView(afterScreenUpdates: false)
+        }
+        shortsOpeningSourceFrame = sourceFrame
+        shortsOpenedShortID = targetShortID
+        shortsOpeningToken = UUID()
+
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+        if selectedTab != .shorts {
+            selectedTab = .shorts
+        }
+    }
+
+    private var returnTabLabel: String {
+        switch previousTab {
+        case .home, .shorts:
+            return "Home"
+        case .music:
+            return "Music"
+        case .you:
+            return store.isIncognito ? "Incognito" : "You"
         }
     }
 
@@ -146,6 +193,13 @@ struct RootTabView: View {
             get: { selectedTab },
             set: { newTab in
                 if newTab == .home && selectedTab == .home {
+                    if !homePath.isEmpty {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                            homePath.removeAll()
+                        }
+                        lastHomeTapAt = .distantPast
+                        return
+                    }
                     let now = Date()
                     if now.timeIntervalSince(lastHomeTapAt) < 0.45 {
                         // Double tap on Home tab: scroll to top AND refresh feed!
@@ -163,12 +217,13 @@ struct RootTabView: View {
                     GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
                     if newTab == .shorts {
                         previousTab = selectedTab
+                        shortsOpeningSourceFrame = nil
+                        shortsOpenedShortID = nil
+                        shortsOpeningToken = UUID()
                         selectedTab = newTab
-                        shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
                     } else {
-                        if !shortsController.isPiPActive {
-                            shortsController.stop()
-                        }
+                        shortsOpeningSourceFrame = nil
+                        shortsOpenedShortID = nil
                         selectedTab = newTab
                     }
                 }
@@ -176,9 +231,21 @@ struct RootTabView: View {
         )
     }
 
+    private var isMusicPlayback: Bool {
+        player.isAudioMode || (player.currentVideo?.isMusic == true)
+    }
+
     private var showsMiniPlayer: Bool {
         player.currentVideo != nil && selectedTab != .shorts &&
             !player.isVideoSheetPresented && !player.isMusicSheetPresented
+    }
+
+    private var showsFloatingVideoMiniPlayer: Bool {
+        showsMiniPlayer && !isMusicPlayback
+    }
+
+    private var showsMusicPill: Bool {
+        showsMiniPlayer && selectedTab == .music && isMusicPlayback
     }
 
     private var tabContent: some View {
@@ -187,23 +254,23 @@ struct RootTabView: View {
                 .glowTabBarMinimize()
 
             Group {
-                if showsMiniPlayer && !player.isAudioMode {
+                if showsFloatingVideoMiniPlayer {
                     FloatingMiniPlayer()
                         .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showsMiniPlayer)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.26), value: showsFloatingVideoMiniPlayer)
         }
     }
 
     private var musicPill: some View {
         Group { musicPillContent }
-            .animation(reduceMotion ? nil : .snappy(duration: 0.23), value: showsMiniPlayer && player.isAudioMode)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.23), value: showsMusicPill)
     }
 
     @ViewBuilder
     private var musicPillContent: some View {
-        if showsMiniPlayer, player.isAudioMode, let track = player.currentVideo {
+        if showsMusicPill, let track = player.currentVideo {
             HStack(spacing: 4) {
                 Button {
                     player.isMusicSheetPresented = true
@@ -257,11 +324,18 @@ struct RootTabView: View {
                             RouteDestinationView(route: route)
                         }
                 }
-                .safeAreaInset(edge: .bottom) { musicPill }
             }
             Tab("Shorts", systemImage: "play.square.stack.fill", value: GlowTab.shorts) {
-                ShortsView(controller: shortsController, isTabSelected: selectedTab == .shorts)
-                    .toolbar(shortsController.isImmersiveFullscreen ? .hidden : .visible, for: .tabBar)
+                ShortsView(
+                    controller: shortsController,
+                    isTabSelected: selectedTab == .shorts,
+                    originPreview: shortsOriginPreview,
+                    openingSourceFrame: shortsOpeningSourceFrame,
+                    openedShortID: shortsOpenedShortID,
+                    openingToken: shortsOpeningToken,
+                    returnTabLabel: returnTabLabel
+                )
+                .toolbar(shortsController.isImmersiveFullscreen ? .hidden : .visible, for: .tabBar)
             }
             Tab("Music", systemImage: "music.note", value: GlowTab.music) {
                 NavigationStack {
@@ -280,105 +354,6 @@ struct RootTabView: View {
                             RouteDestinationView(route: route)
                         }
                 }
-                .safeAreaInset(edge: .bottom) { musicPill }
-            }
-        }
-    }
-
-    // MARK: - YouTube-Style Card-to-Fullscreen Shorts Hero Overlay
-
-    private var shortsHeroOverlay: some View {
-        GeometryReader { geo in
-            let fullW = max(1, geo.size.width)
-            let fullH = max(1, geo.size.height)
-            let source = shortOverlaySourceFrame ?? CGRect(
-                x: fullW * 0.20,
-                y: fullH * 0.22,
-                width: fullW * 0.60,
-                height: fullH * 0.56
-            )
-            let dragMag = min(1.0, hypot(shortOverlayDragOffset.width, max(0, shortOverlayDragOffset.height)) / (fullW * 0.85))
-            let scaleX = shortOverlayExpanded ? max(0.38, 1.0 - dragMag * 0.42) : max(0.15, source.width / fullW)
-            let scaleY = shortOverlayExpanded ? max(0.38, 1.0 - dragMag * 0.42) : max(0.15, source.height / fullH)
-            let targetCenter = shortOverlayExpanded
-                ? CGPoint(x: fullW / 2 + shortOverlayDragOffset.width, y: fullH / 2 + max(-20, shortOverlayDragOffset.height))
-                : CGPoint(x: source.midX, y: source.midY)
-            let cornerR: CGFloat = shortOverlayExpanded ? (dragMag * 22.0) : 12.0
-            let backdropAlpha: Double = shortOverlayExpanded ? max(0.0, 0.60 * (1.0 - Double(dragMag) * 0.9)) : 0.0
-
-            ZStack {
-                Color.black
-                    .opacity(backdropAlpha)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-
-                ShortsView(
-                    controller: shortsController,
-                    isTabSelected: showShortOverlay,
-                    isOverlayMode: true,
-                    onDismissOverlay: {
-                        dismissShortsHeroOverlay(pausePlayback: !shortsController.isPiPActive)
-                    }
-                )
-                .frame(width: fullW, height: fullH)
-                .clipShape(RoundedRectangle(cornerRadius: cornerR, style: .continuous))
-                .scaleEffect(x: scaleX, y: scaleY)
-                .position(targetCenter)
-                .opacity(shortOverlayExpanded ? 1.0 : 0.92)
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 14)
-                        .onChanged { value in
-                            let fromLeftEdge = value.startLocation.x < 52 && value.translation.width > 0
-                            let isHorizontalRight = fromLeftEdge && abs(value.translation.width) > abs(value.translation.height) * 0.9
-                            if isHorizontalRight || shortOverlayDragOffset != .zero {
-                                shortOverlayDragOffset = CGSize(
-                                    width: max(0, value.translation.width),
-                                    height: value.translation.height * 0.35
-                                )
-                            }
-                        }
-                        .onEnded { value in
-                            guard shortOverlayDragOffset != .zero else { return }
-                            if value.translation.width > fullW * 0.24 || value.predictedEndTranslation.width > fullW * 0.42 {
-                                dismissShortsHeroOverlay(pausePlayback: !shortsController.isPiPActive)
-                            } else {
-                                withAnimation(.easeOut(duration: 0.20)) {
-                                    shortOverlayDragOffset = .zero
-                                }
-                            }
-                        }
-                )
-            }
-        }
-    }
-
-    private func openShortsHeroOverlay(sourceFrame: CGRect?) {
-        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-        shortOverlaySourceFrame = sourceFrame
-        shortOverlayDragOffset = .zero
-        shortOverlayExpanded = false
-        shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
-        showShortOverlay = true
-        DispatchQueue.main.async {
-            withAnimation(.easeOut(duration: 0.22)) {
-                shortOverlayExpanded = true
-            }
-        }
-    }
-
-    private func dismissShortsHeroOverlay(pausePlayback: Bool) {
-        if pausePlayback {
-            shortsController.pause()
-        }
-        withAnimation(.easeInOut(duration: 0.18)) {
-            shortOverlayExpanded = false
-            shortOverlayDragOffset = .zero
-        }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            if !shortOverlayExpanded {
-                showShortOverlay = false
-                shortOverlaySourceFrame = nil
             }
         }
     }

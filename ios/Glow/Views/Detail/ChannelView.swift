@@ -565,29 +565,37 @@ private struct CompactShortTile: View {
     @EnvironmentObject private var player: GlowPlayerManager
 
     var body: some View {
-        Button {
-            player.openShort(video, inQueue: queue.isEmpty ? [video] : queue)
-        } label: {
-            Color.clear
-                .aspectRatio(9.0 / 16.0, contentMode: .fit)
-                .overlay(
-                    ZStack(alignment: .bottomLeading) {
-                        AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 0, maxPixelSize: 380)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .clipped()
-                        Color.black.opacity(0.32)
-                            .frame(height: 36)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                        Text(video.viewCountText.isEmpty ? video.title : video.viewCountText)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .padding(.horizontal, 6)
-                            .padding(.bottom, 6)
+        Color.clear
+            .aspectRatio(9.0 / 16.0, contentMode: .fit)
+            .overlay {
+                GeometryReader { cardGeo in
+                    Button {
+                        player.openShort(
+                            video,
+                            inQueue: queue.isEmpty ? [video] : queue,
+                            sourceFrame: cardGeo.frame(in: .global)
+                        )
+                    } label: {
+                        ZStack(alignment: .bottomLeading) {
+                            AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 0, maxPixelSize: 380)
+                                .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                                .clipped()
+                            Color.black.opacity(0.32)
+                                .frame(height: 36)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                            Text(video.viewCountText.isEmpty ? video.title : video.viewCountText)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.bottom, 6)
+                        }
+                        .frame(width: cardGeo.size.width, height: cardGeo.size.height)
+                        .clipped()
                     }
-                )
-                .clipped()
-        }
-        .buttonStyle(.plain)
+                    .buttonStyle(.plain)
+                }
+            }
+            .clipped()
     }
 }

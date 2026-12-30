@@ -185,11 +185,7 @@ struct MusicView: View {
                             LazyHStack(alignment: .top, spacing: 14) {
                                 ForEach(artists) { track in
                                     Button {
-                                        if track.channelId.isEmpty {
-                                            navigateToMusicSearchQuery = track.channelName
-                                        } else {
-                                            selectedArtist = track
-                                        }
+                                        selectedArtist = track
                                     } label: {
                                         VStack(spacing: 8) {
                                             AsyncThumbView(url: URL(string: track.channelAvatarURL) ?? track.highResThumbnailURL, cornerRadius: 36)
@@ -244,7 +240,12 @@ struct MusicView: View {
         .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         .navigationTitle("Music")
         .navigationDestination(item: $selectedArtist) { track in
-            ChannelView(channelId: track.channelId, fallbackName: track.channelName)
+            MusicArtistView(
+                artistId: track.channelId,
+                fallbackName: track.channelName,
+                fallbackAvatarURL: track.channelAvatarURL,
+                knownSongs: shelves.flatMap(\.items)
+            )
         }
         .sheet(isPresented: $showMixBuilder) {
             MusicMixBuilder()
@@ -546,29 +547,43 @@ struct MusicView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(items) { track in
-                        Button {
-                            player.playMusic(track, inQueue: items)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                AsyncThumbView(url: track.highResThumbnailURL, cornerRadius: 12)
-                                    .frame(width: 148, height: 148)
-                                    .clipped()
-                                Text(track.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                    .frame(width: 148, alignment: .leading)
-                                Text(track.channelName)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .frame(width: 148, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Button {
+                                player.playMusic(track, inQueue: items)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    AsyncThumbView(url: track.highResThumbnailURL, cornerRadius: 12)
+                                        .frame(width: 148, height: 148)
+                                        .clipped()
+                                    Text(track.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                        .frame(width: 148, alignment: .leading)
+                                }
+                            }
+                            if !track.channelName.isEmpty {
+                                Button {
+                                    selectedArtist = track
+                                } label: {
+                                    Text(track.channelName)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .frame(width: 148, height: 30, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                }
+                                .accessibilityHint("Opens artist songs")
                             }
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
                             Button("Play next", systemImage: "text.insert") { player.enqueue(queueTracks([track]), playNext: true) }
                             Button("Add to queue", systemImage: "text.append") { player.enqueue(queueTracks([track])) }
+                            if !track.channelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Button("View artist", systemImage: "music.mic") {
+                                    selectedArtist = track
+                                }
+                            }
                         }
                     }
                 }

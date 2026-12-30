@@ -19,6 +19,7 @@ struct SearchView: View {
     @State private var isLoading: Bool = false
     @State private var isLoadingMore: Bool = false
     @State private var errorMessage: String?
+    @State private var selectedMusicArtist: ChannelInfo?
 
     @State private var activeSearchID = UUID()
     @State private var autoFocusTask: Task<Void, Never>?
@@ -131,6 +132,14 @@ struct SearchView: View {
             .glowProgressiveEdgeBlur(.bottom, enabled: store.settings.progressiveBlurEnabled)
         }
         .toolbar(.hidden, for: .navigationBar)
+        .navigationDestination(item: $selectedMusicArtist) { artist in
+            MusicArtistView(
+                artistId: artist.id,
+                fallbackName: artist.name,
+                fallbackAvatarURL: artist.avatarURL,
+                knownSongs: results.videos
+            )
+        }
         .enableInteractivePopGesture()
         .onAppear {
             if !didAutoFocus {
@@ -420,7 +429,9 @@ struct SearchView: View {
             case .music:
                 if !results.channels.isEmpty {
                     Text("Artists").font(.headline).padding(.horizontal)
-                    channelsSection(items: results.channels, enablePagination: false)
+                    ForEach(results.channels) { artist in
+                        artistRow(artist)
+                    }
                 }
                 if !results.videos.isEmpty {
                     Text("Songs").font(.headline).padding(.horizontal)
@@ -612,6 +623,50 @@ struct SearchView: View {
         }
     }
 
+    private func artistRow(_ artist: ChannelInfo) -> some View {
+        NavigationLink {
+            MusicArtistView(
+                artistId: artist.id,
+                fallbackName: artist.name,
+                fallbackAvatarURL: artist.avatarURL,
+                knownSongs: results.videos
+            )
+        } label: {
+            HStack(spacing: 12) {
+                ChannelAvatarView(
+                    channelId: artist.id,
+                    channelName: artist.name,
+                    avatarURL: artist.avatarURL,
+                    size: 52
+                )
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(artist.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if !artist.subscriberCountText.isEmpty {
+                        Text(artist.subscriberCountText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text("Artist")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func channelRow(_ ch: ChannelInfo) -> some View {
         NavigationLink(value: AppRoute.channel(ch.id, ch.name)) {
             HStack(spacing: 12) {
@@ -704,6 +759,31 @@ struct SearchView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button("Play next", systemImage: "text.insert") {
+                var song = video
+                song.isMusic = true
+                player.enqueue([song], playNext: true)
+            }
+            Button("Add to queue", systemImage: "text.append") {
+                var song = video
+                song.isMusic = true
+                player.enqueue([song])
+            }
+            if !video.channelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button("View artist", systemImage: "music.mic") {
+                    selectedMusicArtist = ChannelInfo(
+                        id: video.channelId,
+                        name: video.channelName,
+                        handle: "",
+                        avatarURL: video.channelAvatarURL,
+                        bannerURL: "",
+                        subscriberCountText: "",
+                        descriptionText: ""
+                    )
+                }
+            }
+        }
     }
 
     private func seeAllPill(_ title: String, action: @escaping () -> Void) -> some View {

@@ -7,7 +7,9 @@ struct PlaybackQueue: View {
         List {
             ForEach(player.queue) { item in
                 Button {
-                    if player.currentVideo?.id != item.id { player.playVideo(item, openPlayer: false) }
+                    if item.isMusic || player.currentVideo?.id != item.id {
+                        player.playVideo(item, openPlayer: false)
+                    }
                 } label: {
                     HStack(spacing: 12) {
                         AsyncThumbView(url: item.highResThumbnailURL, cornerRadius: 8)
