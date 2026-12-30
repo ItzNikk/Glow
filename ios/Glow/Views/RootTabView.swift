@@ -196,15 +196,20 @@ struct RootTabView: View {
         }
     }
 
-    @ViewBuilder
     private var musicPill: some View {
+        Group { musicPillContent }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.23), value: showsMiniPlayer && player.isAudioMode)
+    }
+
+    @ViewBuilder
+    private var musicPillContent: some View {
         if showsMiniPlayer, player.isAudioMode, let track = player.currentVideo {
             HStack(spacing: 4) {
                 Button {
                     player.isMusicSheetPresented = true
                 } label: {
                     HStack(spacing: 10) {
-                        AsyncThumbView(url: track.highResThumbnailURL, cornerRadius: 18)
+                        AsyncThumbView(url: track.highResThumbnailURL, cornerRadius: 18, maxPixelSize: 120)
                             .frame(width: 36, height: 36)
                             .clipShape(Circle())
                         VStack(alignment: .leading, spacing: 2) {
@@ -217,9 +222,13 @@ struct RootTabView: View {
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
+                .contentTransition(.opacity)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: track.id)
                 .accessibilityHint("Opens Now Playing")
                 Button(action: player.togglePlayPause) {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .contentTransition(.symbolEffect(.replace))
+                        .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: player.isPlaying)
                         .frame(width: 44, height: 44)
                 }
                 .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
@@ -235,6 +244,7 @@ struct RootTabView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 6)
             .contextMenu { Button("Stop playback", action: player.stop) }
+            .transition(reduceMotion ? .opacity : .offset(y: 12).combined(with: .opacity))
         }
     }
 

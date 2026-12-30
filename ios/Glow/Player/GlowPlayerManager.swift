@@ -117,6 +117,7 @@ final class GlowPlayerManager: ObservableObject {
     @Published var sleepTimerRemaining: Int? = nil
 
     private var timeObserver: Any?
+    private weak var completedItem: AVPlayerItem?
     private var endObserver: NSObjectProtocol?
     private var windowObservation: NSKeyValueObservation?
     private var statusObservation: NSKeyValueObservation?
@@ -459,7 +460,7 @@ final class GlowPlayerManager: ObservableObject {
             sponsorSegments = prepared.segments
             let elapsed = player.currentTime().seconds
             currentTime = elapsed.isFinite ? elapsed : 0
-            if let length = player.currentItem?.duration.seconds, length.isFinite { duration = length }
+            if let item = player.currentItem { refreshDuration(item) }
             isPlaying = true
             isLoading = false
             updateNowPlaying(video: video)
@@ -520,12 +521,13 @@ final class GlowPlayerManager: ObservableObject {
             if updatedVideo.channelId.isEmpty {
                 updatedVideo.channelId = resolution.channelId
             }
-            if updatedVideo.durationSeconds == 0 {
+            if resolution.durationSeconds > 0 {
+                updatedVideo.durationText = GlowFormat.duration(resolution.durationSeconds)
                 updatedVideo.durationSeconds = resolution.durationSeconds
             }
             currentVideo = updatedVideo
             isLiveStream = resolution.isLive || video.isLive
-            duration = Double(max(video.durationSeconds, resolution.durationSeconds))
+            duration = Double(updatedVideo.durationSeconds)
 
             let picked: StreamOption?
             let preferredCap = settings.preferredQuality
@@ -659,7 +661,7 @@ final class GlowPlayerManager: ObservableObject {
             Task { @MainActor in
                 guard let self, self.player.currentItem === observedItem else { return }
                 if observedItem.status == .readyToPlay {
-                    if !self.isLiveStream && observedItem.duration.isIndefinite {
+                    if self.currentVideo?.isMusic != true && !self.isLiveStream && observedItem.duration.isIndefinite {
                         self.isLiveStream = true
                     }
                     if self.isLiveStream {
@@ -669,10 +671,7 @@ final class GlowPlayerManager: ObservableObject {
                         }
                         self.updateLiveWindow(observedItem)
                     } else {
-                        let secs = observedItem.duration.seconds
-                        if secs.isFinite && secs > 0 {
-                            self.duration = secs
-                        }
+                        self.refreshDuration(observedItem)
                         if resumeSeconds > 5 && resumeSeconds < self.duration - 5 {
                             self.seek(to: resumeSeconds)
                         }
@@ -711,7 +710,7 @@ final class GlowPlayerManager: ObservableObject {
         windowObservation = item.observe(\.seekableTimeRanges, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor in
                 guard let self, self.player.currentItem === item else { return }
-                if !self.isLiveStream && item.status == .readyToPlay && item.duration.isIndefinite {
+                if self.currentVideo?.isMusic != true && !self.isLiveStream && item.status == .readyToPlay && item.duration.isIndefinite {
                     self.isLiveStream = true
                 }
                 if self.isLiveStream {
@@ -1273,7 +1272,7 @@ final class GlowPlayerManager: ObservableObject {
             var song = MusicTaste(store: LocalStore.shared).rank(candidates, limit: 1).first
             song?.isMusic = true
             self.radioNext = song
-            if self.waitingForRadio && self.isPlaying {
+            if self.waitingForRadio {
                 self.waitingForRadio = false
                 if song == nil {
                     self.isPlaying = false
@@ -1376,6 +1375,7 @@ final class GlowPlayerManager: ObservableObject {
             }
             if !Task.isCancelled {
                 player.pause()
+                waitingForRadio = false
                 isPlaying = false
                 sleepTimerRemaining = nil
                 showToast("Sleep timer paused playback")
@@ -1478,7 +1478,7 @@ final class GlowPlayerManager: ObservableObject {
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak observed = player] time in
             Task { @MainActor in
-                guard let self, self.player === observed else { return }
+                guard let self, self.player === observed, !self.isLoading else { return }
                 let secs = time.seconds
                 guard secs.isFinite else { return }
                 let skipStartupZeroTick = self.isLiveStream
@@ -1486,14 +1486,22 @@ final class GlowPlayerManager: ObservableObject {
                     && self.player.timeControlStatus != .playing
                     && secs < 1
                     && self.seekableEnd > 10
+                if let item = observed?.currentItem, self.completedItem === item,
+                   self.activeSeekTarget == nil, secs < self.duration - 0.2, observed?.rate != 0 {
+                    self.completedItem = nil
+                }
                 if self.activeSeekTarget == nil && !skipStartupZeroTick && self.currentTime != secs {
                     self.currentTime = secs
                 }
                 if let item = self.player.currentItem {
-                    if !self.isLiveStream && item.status == .readyToPlay && item.duration.isIndefinite {
+                    if self.currentVideo?.isMusic != true && !self.isLiveStream && item.status == .readyToPlay && item.duration.isIndefinite {
                         self.isLiveStream = true
                     }
-                    if self.isLiveStream { self.updateLiveWindow(item) }
+                    if self.isLiveStream {
+                        self.updateLiveWindow(item)
+                    } else if item.status == .readyToPlay {
+                        self.refreshDuration(item)
+                    }
                 }
 
                 if self.isPlaying, self.currentVideo?.isMusic == true, !self.isLoading, !self.isLiveStream,
@@ -1523,21 +1531,33 @@ final class GlowPlayerManager: ObservableObject {
             guard let self,
                   let endedItem = notification.object as? AVPlayerItem else { return }
             Task { @MainActor in
-                guard endedItem === self.player.currentItem else { return }
-                if let video = self.currentVideo {
-                    GlowNeuroEngine.shared.recordWatch(video: video, completionRatio: 1.0)
-                    LocalStore.shared.recordHistory(video: video, positionSeconds: self.duration, durationSeconds: self.duration)
-                }
-                if let next = self.nextForCrossfade, let ready = self.crossfade.take(id: next.id) {
-                    if self.queueIndex + 1 == self.queue.count { self.queue.append(next) }
-                    self.queueIndex += 1
-                    await self.loadAndStart(video: next, audioOnly: true, prepared: ready)
-                    return
-                }
-                self.crossfade.cancel()
-                self.playNext()
+                await self.finishPlayback(of: endedItem)
             }
         }
+    }
+
+    private func refreshDuration(_ item: AVPlayerItem) {
+        let length = item.duration.seconds
+        guard length.isFinite, length > 0, abs(length - duration) > 0.01 else { return }
+        duration = length
+        updateNowPlayingPlaybackState()
+    }
+
+    private func finishPlayback(of item: AVPlayerItem) async {
+        guard item === player.currentItem, completedItem !== item, !isLoading else { return }
+        completedItem = item
+        if let video = currentVideo {
+            GlowNeuroEngine.shared.recordWatch(video: video, completionRatio: 1.0)
+            LocalStore.shared.recordHistory(video: video, positionSeconds: duration, durationSeconds: duration)
+        }
+        if let next = nextForCrossfade, let ready = crossfade.take(id: next.id) {
+            if queueIndex + 1 == queue.count { queue.append(next) }
+            queueIndex += 1
+            await loadAndStart(video: next, audioOnly: true, prepared: ready)
+            return
+        }
+        crossfade.cancel()
+        playNext()
     }
 
     private func evaluateSwitchOutcome() {
@@ -1656,10 +1676,16 @@ final class GlowPlayerManager: ObservableObject {
                         self.updateLiveWindow(item)
                     }
                 case .paused:
-                    // The end notification owns the transition to a prepared song.
+                    // A paused item at its actual endpoint can precede the end notification.
                     if self.isAudioMode, let item = observed?.currentItem,
                        item.duration.seconds.isFinite,
-                       item.currentTime().seconds >= item.duration.seconds - 0.2 { return }
+                       item.duration.seconds > 0, self.activeSeekTarget == nil,
+                       item.currentTime().seconds >= item.duration.seconds - 0.2 {
+                        if self.isPlaying && item.currentTime().seconds >= item.duration.seconds - 0.03 {
+                            await self.finishPlayback(of: item)
+                        }
+                        return
+                    }
                     let oldStatus = change.oldValue
                     if (oldStatus == .playing || oldStatus == .waitingToPlayAtSpecifiedRate),
                        !self.isLoading,

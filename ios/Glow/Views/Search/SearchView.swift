@@ -26,9 +26,11 @@ struct SearchView: View {
     @State private var searchTask: Task<Void, Never>?
     @State private var loadMoreTask: Task<Void, Never>?
 
+    private let musicOnly: Bool
     private let initialQuery: String
 
     init(initialFilter: SearchFilter = .all, initialQuery: String = "") {
+        musicOnly = initialFilter == .music
         _filter = State(initialValue: initialFilter)
         self.initialQuery = initialQuery
     }
@@ -48,7 +50,9 @@ struct SearchView: View {
         switch filter {
         case .all:
             return results.videos.isEmpty && results.shorts.isEmpty && results.channels.isEmpty && results.playlists.isEmpty
-        case .videos, .music:
+        case .music:
+            return results.videos.isEmpty && results.channels.isEmpty
+        case .videos:
             return results.videos.isEmpty
         case .shorts:
             return results.shorts.isEmpty
@@ -193,7 +197,7 @@ struct SearchView: View {
                     .accessibilityLabel("Back")
 
                     HStack(spacing: 6) {
-                        TextField(isMusicSearch ? "Search music, artists, albums" : "Search Glow", text: $query)
+                        TextField(isMusicSearch ? "Search songs and artists" : "Search Glow", text: $query)
                             .focused($isFieldFocused)
                             .font(.subheadline)
                             .submitLabel(.search)
@@ -223,7 +227,7 @@ struct SearchView: View {
                 }
                 .padding(.horizontal, 10)
 
-                if !submittedQuery.isEmpty {
+                if !musicOnly && !submittedQuery.isEmpty {
                     filterBar
                 }
             }
@@ -414,7 +418,14 @@ struct SearchView: View {
             case .videos:
                 videosSection(isMusic: false)
             case .music:
-                videosSection(isMusic: true)
+                if !results.channels.isEmpty {
+                    Text("Artists").font(.headline).padding(.horizontal)
+                    channelsSection(items: results.channels, enablePagination: false)
+                }
+                if !results.videos.isEmpty {
+                    Text("Songs").font(.headline).padding(.horizontal)
+                    videosSection(isMusic: true)
+                }
             case .channels:
                 channelsSection(items: results.channels, enablePagination: true)
             case .playlists:
@@ -869,6 +880,8 @@ struct SearchView: View {
             }
 
             do {
+                async let artists: [ChannelInfo] = activeFilter == .music
+                    ? InnerTubeService.shared.searchMusicArtists(query: trimmed) : []
                 let page: (bundle: SearchResultsBundle, continuation: String?)
                 do {
                     page = try await InnerTubeService.shared.fetchSearchPage(
@@ -895,7 +908,23 @@ struct SearchView: View {
                       activeSearchID == searchID,
                       submittedQuery == trimmed,
                       filter == activeFilter else { return }
-                results = page.bundle
+                var bundle = page.bundle
+                if activeFilter == .music {
+                    let matches = await artists
+                    guard !Task.isCancelled, activeSearchID == searchID else { return }
+                    var seen = Set<String>()
+                    bundle.channels = (matches + bundle.channels).filter { seen.insert($0.id).inserted }
+                    if bundle.channels.isEmpty {
+                        for song in bundle.videos where song.channelId.hasPrefix("UC") && !song.channelName.isEmpty {
+                            guard seen.insert(song.channelId).inserted else { continue }
+                            bundle.channels.append(ChannelInfo(id: song.channelId, name: song.channelName,
+                                handle: "", avatarURL: song.channelAvatarURL, bannerURL: "",
+                                subscriberCountText: "", descriptionText: ""))
+                            if bundle.channels.count == 3 { break }
+                        }
+                    }
+                }
+                results = bundle
                 continuationToken = page.continuation
             } catch is CancellationError {
                 return

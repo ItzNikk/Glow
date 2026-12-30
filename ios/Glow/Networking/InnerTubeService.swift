@@ -511,6 +511,34 @@ actor InnerTubeService {
         return InnerTubeParsers.parseSuggestions(from: raw)
     }
 
+    func searchMusicArtists(query: String) async -> [ChannelInfo] {
+        let client = YouTubeClientConfig.webRemix
+        let body: [String: Any] = [
+            "context": client.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
+            "query": query,
+            "params": "EgWKAQIgAWoMEA4QChADEAQQCRAF"
+        ]
+        guard let json = try? await postJSON(urlString: YouTubeClientConfig.apiYouTubeMusic + "search",
+                                             client: client, origin: YouTubeClientConfig.originYouTubeMusic,
+                                             body: body) else { return [] }
+        var artists: [ChannelInfo] = []
+        var seen = Set<String>()
+        for (_, row) in InnerTubeParsers.collectObjects(in: json, matching: ["musicResponsiveListItemRenderer"]) {
+            guard let id = InnerTubeParsers.firstString(in: row, path: ["navigationEndpoint", "browseEndpoint", "browseId"]),
+                  id.hasPrefix("UC"), let columns = row["flexColumns"] as? [[String: Any]],
+                  let first = columns.first else { continue }
+            let name = InnerTubeParsers.text(from: InnerTubeParsers.firstNode(in: first,
+                path: ["musicResponsiveListItemFlexColumnRenderer", "text"]))
+            guard !name.isEmpty, seen.insert(id).inserted else { continue }
+            let thumbnail = InnerTubeParsers.firstNode(in: row, path: ["thumbnail", "musicThumbnailRenderer", "thumbnail"])
+            artists.append(ChannelInfo(id: id, name: name, handle: "",
+                avatarURL: InnerTubeParsers.bestThumbnail(from: thumbnail), bannerURL: "",
+                subscriberCountText: "", descriptionText: ""))
+            if artists.count == 4 { break }
+        }
+        return artists
+    }
+
     func search(query: String, filter: SearchFilter = .all) async throws -> SearchResultsBundle {
         let page = try await fetchSearchPage(query: query, filter: filter, continuation: nil)
         return page.bundle

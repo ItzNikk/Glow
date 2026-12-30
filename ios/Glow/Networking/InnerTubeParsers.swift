@@ -468,6 +468,20 @@ enum InnerTubeParsers {
             }
         }
 
+        // Music search can put the runtime in a separate column after the album.
+        if durationSeconds == 0 {
+            for column in flexCols.dropFirst(2) {
+                let node = firstNode(in: column, path: ["musicResponsiveListItemFlexColumnRenderer", "text"])
+                let value = text(from: node).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard value.contains(":"), value.allSatisfy({ $0.isNumber || $0 == ":" }) else { continue }
+                durationSeconds = GlowFormat.parseDuration(value)
+                if durationSeconds > 0 {
+                    durationText = value
+                    break
+                }
+            }
+        }
+
         if durationSeconds == 0, let fixedCols = obj["fixedColumns"] as? [[String: Any]], let first = fixedCols.first {
             let dText = text(from: firstNode(in: first, path: ["musicResponsiveListItemFixedColumnRenderer", "text"]))
             durationText = dText

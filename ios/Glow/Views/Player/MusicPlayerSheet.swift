@@ -92,7 +92,7 @@ struct MusicPlayerSheet: View {
             VStack(spacing: 4) {
                 Slider(
                     value: Binding(
-                        get: { isScrubbing ? scrubValue : player.currentTime },
+                        get: { min(max(1, player.duration), max(0, isScrubbing ? scrubValue : player.currentTime)) },
                         set: { scrubValue = $0 }
                     ),
                     in: 0...max(1, player.duration),
@@ -101,10 +101,15 @@ struct MusicPlayerSheet: View {
                         if !editing { player.seek(to: scrubValue) }
                     }
                 )
+                .disabled(player.duration <= 0)
+                .onChange(of: player.currentVideo?.id) { _, _ in
+                    isScrubbing = false
+                    scrubValue = 0
+                }
                 HStack {
                     Text(GlowFormat.duration(isScrubbing ? scrubValue : player.currentTime))
                     Spacer()
-                    Text(GlowFormat.duration(player.duration))
+                    Text(player.duration > 0 ? GlowFormat.duration(player.duration) : "?:??")
                 }
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
