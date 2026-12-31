@@ -1790,7 +1790,7 @@ actor InnerTubeService {
             }
         }
 
-        if let bestFallback {
+        if audioOnly, let bestFallback {
             return bestFallback
         }
 

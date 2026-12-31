@@ -315,7 +315,7 @@ final class ShortsFeedController: ObservableObject {
         isVideoReady = false
         playbackErrorMessage = nil
         streamDebugInfo = nil
-        let failedClients = retry ? Set(candidateQueue.map(\.clientName)) : Set<String>()
+        let failedClients = retry && !usingFallback ? Set(candidateQueue.map(\.clientName)) : Set<String>()
         usingFallback = retry
         candidateQueue = []
         candidateIndex = 0
@@ -406,6 +406,9 @@ final class ShortsFeedController: ObservableObject {
         guard index < candidateQueue.count else {
             isVideoLoading = false
             isPlaying = false
+            clearItemObservers()
+            player.pause()
+            player.replaceCurrentItem(with: nil)
             playbackErrorMessage = "No playable video track found."
             if !usingFallback, let short = shorts.first(where: { $0.id == activeID }) {
                 activateShort(short, retry: true)
@@ -472,7 +475,7 @@ final class ShortsFeedController: ObservableObject {
 
         player.replaceCurrentItem(with: item)
         player.isMuted = isMuted
-        player.playImmediately(atRate: 1)
+        player.play()
         videoCheckTask = Task { [weak self, weak item] in
             do { try await Task.sleep(for: .seconds(7)) } catch { return }
             guard let self, let item, self.loadToken == token, self.player.currentItem === item,
@@ -626,16 +629,11 @@ struct ShortsView: View {
     @EnvironmentObject private var neuro: GlowNeuroEngine
     @Environment(\.scenePhase) private var scenePhase
 
-    private enum GestureAxis {
-        case vertical
-        case predictiveBack
-    }
-
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var isTouchDown: Bool = false
 
     @State private var verticalDragOffset: CGFloat = 0
-    @State private var activeGestureAxis: GestureAxis? = nil
+    @State private var isPaging = false
     @State private var togglePiP: Bool = false
 
     @State private var transitionProgress: CGFloat = 1.0
@@ -779,113 +777,71 @@ struct ShortsView: View {
                     }
                     .frame(width: pageSize.width, height: pageSize.height)
                     .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 10, coordinateSpace: .local)
-                            .updating($isTouchDown) { _, state, _ in
-                                state = true
-                            }
+                    .gesture(PlayerBackPan { dx in
+                        guard !isClosingToOrigin, !isPaging else { return }
+                        isBackGestureActive = true
+                        backDragTranslation = CGSize(width: dx, height: 0)
+                        backDragProgress = min(1, dx / max(1, pageSize.width * 0.5))
+                        didCrossBackThreshold = dx > pageSize.width * 0.26
+                    } ended: { commit in
+                        guard isBackGestureActive else { return }
+                        if !commit {
+                            cancelBackGesture()
+                        } else if isOverlayMode {
+                            resetTransitionState()
+                            onDismissOverlay?()
+                        } else {
+                            commitBackToOrigin(pageSize: pageSize, fromDrag: true)
+                        }
+                    })
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+                            .updating($isTouchDown) { _, state, _ in state = true }
                             .onChanged { value in
-                                guard !isClosingToOrigin else { return }
-
-                                if activeGestureAxis == nil {
-                                    let dx = value.translation.width
-                                    let dy = value.translation.height
-                                    let startsAtLeftEdge = value.startLocation.x < 56
-                                    let edgeBack = startsAtLeftEdge && dx > 8 && abs(dx) > abs(dy) * 1.1
-                                    let fullWidthBack = !isOverlayMode && dx > 16 && abs(dx) > abs(dy) * 1.65
-                                    if edgeBack || fullWidthBack {
-                                        activeGestureAxis = .predictiveBack
-                                        isBackGestureActive = true
-                                        if transitionProgress < 1.0 {
-                                            transitionProgress = 1.0
-                                        }
-                                    } else if abs(dy) > abs(dx) * 1.15, !controller.shorts.isEmpty {
-                                        activeGestureAxis = .vertical
-                                    } else {
-                                        return
-                                    }
-                                }
-
-                                switch activeGestureAxis {
-                                case .predictiveBack:
-                                    let dx = max(0, value.translation.width)
-                                    let progress = max(0, min(1, dx / max(1, pageSize.width * 0.50)))
-                                    backDragTranslation = CGSize(width: dx, height: value.translation.height * 0.38)
-                                    backDragProgress = progress
-
-                                    let crossed = dx > pageSize.width * 0.22
-                                    if crossed != didCrossBackThreshold {
-                                        didCrossBackThreshold = crossed
-                                        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                                    }
-                                case .vertical:
-                                    let current = controller.shorts.firstIndex(where: { $0.id == controller.activeShortID }) ?? 0
-                                    let dy = value.translation.height
-                                    let atBoundary = (current == 0 && dy > 0) || (current == controller.shorts.count - 1 && dy < 0)
-                                    verticalDragOffset = min(pageSize.height, max(-pageSize.height, dy)) * (atBoundary ? 0.18 : 1.0)
-                                case nil:
-                                    break
-                                }
+                                guard !isClosingToOrigin, !isBackGestureActive, !controller.shorts.isEmpty,
+                                      isPaging || abs(value.translation.height) > abs(value.translation.width) * 1.15 else { return }
+                                isPaging = true
+                                let current = controller.shorts.firstIndex(where: { $0.id == controller.activeShortID }) ?? 0
+                                let dy = value.translation.height
+                                let atBoundary = (current == 0 && dy > 0) || (current == controller.shorts.count - 1 && dy < 0)
+                                verticalDragOffset = min(pageSize.height, max(-pageSize.height, dy)) * (atBoundary ? 0.18 : 1.0)
                             }
                             .onEnded { value in
-                                let axis = activeGestureAxis
-                                activeGestureAxis = nil
-                                switch axis {
-                                case .predictiveBack:
-                                    guard isBackGestureActive else { return }
-                                    let dx = value.translation.width
-                                    let predictedDx = value.predictedEndTranslation.width
-                                    let shouldCommit = dx > pageSize.width * 0.22 || (predictedDx > pageSize.width * 0.38 && dx > 32)
-                                    if shouldCommit {
-                                        if isOverlayMode {
-                                            resetTransitionState()
-                                            onDismissOverlay?()
-                                        } else {
-                                            commitBackToOrigin(pageSize: pageSize, fromDrag: true)
-                                        }
-                                    } else {
-                                        cancelBackGesture()
-                                    }
-                                case .vertical:
-                                    guard !isClosingToOrigin else {
+                                guard isPaging else { return }
+                                isPaging = false
+                                guard !isClosingToOrigin else {
+                                    verticalDragOffset = 0
+                                    return
+                                }
+                                let current = controller.shorts.firstIndex(where: { $0.id == controller.activeShortID }) ?? 0
+                                let predicted = value.predictedEndTranslation.height
+                                var target = current
+                                if predicted < -pageSize.height * 0.22 { target += 1 }
+                                if predicted > pageSize.height * 0.22 { target -= 1 }
+                                if target != current, controller.shorts.indices.contains(target) {
+                                    let delta = CGFloat(target - current) * pageSize.height
+                                    verticalDragOffset += delta
+                                    GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                                    controller.selectShort(
+                                        id: controller.shorts[target].id,
+                                        mainPlayer: player,
+                                        store: store,
+                                        neuro: neuro
+                                    )
+                                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.26, extraBounce: 0)) {
                                         verticalDragOffset = 0
-                                        return
                                     }
-                                    let current = controller.shorts.firstIndex(where: { $0.id == controller.activeShortID }) ?? 0
-                                    let predicted = value.predictedEndTranslation.height
-                                    var target = current
-                                    if predicted < -pageSize.height * 0.22 { target += 1 }
-                                    if predicted > pageSize.height * 0.22 { target -= 1 }
-                                    if target != current, controller.shorts.indices.contains(target) {
-                                        let delta = CGFloat(target - current) * pageSize.height
-                                        verticalDragOffset += delta
-                                        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                                        controller.selectShort(
-                                            id: controller.shorts[target].id,
-                                            mainPlayer: player,
-                                            store: store,
-                                            neuro: neuro
-                                        )
-                                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.26, extraBounce: 0)) {
-                                            verticalDragOffset = 0
-                                        }
-                                    } else {
-                                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24, extraBounce: 0)) {
-                                            verticalDragOffset = 0
-                                        }
+                                } else {
+                                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.24, extraBounce: 0)) {
+                                        verticalDragOffset = 0
                                     }
-                                case nil:
-                                    break
                                 }
                             }
                     )
                     .onChange(of: isTouchDown) { _, active in
-                        if !active && activeGestureAxis != nil && !isClosingToOrigin {
-                            let axis = activeGestureAxis
-                            activeGestureAxis = nil
-                            if axis == .predictiveBack && isBackGestureActive {
-                                cancelBackGesture()
-                            } else if axis == .vertical && verticalDragOffset != 0 {
+                        if !active && isPaging && !isClosingToOrigin {
+                            isPaging = false
+                            if verticalDragOffset != 0 {
                                 withAnimation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0)) {
                                     verticalDragOffset = 0
                                 }
@@ -1107,7 +1063,7 @@ struct ShortsView: View {
         isClosingToOrigin = false
         isSlidingOutFromDrag = false
         isBackGestureActive = false
-        activeGestureAxis = nil
+        isPaging = false
         verticalDragOffset = 0
         backDragTranslation = .zero
         backDragProgress = 0
@@ -1140,7 +1096,8 @@ struct ShortsView: View {
     private func commitBackToOrigin(pageSize: CGSize, fromDrag: Bool = false) {
         guard !isClosingToOrigin else { return }
         isClosingToOrigin = true
-        isSlidingOutFromDrag = fromDrag
+        let slide = fromDrag && (openingSourceFrame == nil || controller.activeShortID != openedShortID)
+        isSlidingOutFromDrag = slide
         isBackGestureActive = false
         didCrossBackThreshold = false
         GlowHaptics.light(enabled: store.settings.hapticsEnabled)
@@ -1153,7 +1110,7 @@ struct ShortsView: View {
             return
         }
 
-        if fromDrag {
+        if slide {
             withAnimation(.spring(response: 0.22, dampingFraction: 0.92)) {
                 backDragTranslation = CGSize(width: pageSize.width * 1.04, height: backDragTranslation.height)
                 backDragProgress = 1.0
@@ -1168,7 +1125,7 @@ struct ShortsView: View {
 
         closeTask?.cancel()
         closeTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: fromDrag ? 210_000_000 : 250_000_000)
+            try? await Task.sleep(nanoseconds: slide ? 210_000_000 : 250_000_000)
             guard !Task.isCancelled, isClosingToOrigin else { return }
             controller.stop()
             player.returnFromShortsTick += 1
@@ -1181,7 +1138,7 @@ struct ShortsView: View {
         isClosingToOrigin = false
         isSlidingOutFromDrag = false
         isBackGestureActive = false
-        activeGestureAxis = nil
+        isPaging = false
         verticalDragOffset = 0
         backDragTranslation = .zero
         backDragProgress = 0

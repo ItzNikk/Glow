@@ -45,7 +45,11 @@ struct RootTabView: View {
             }
         }
         .screenGlow(active: feedAI.count > 0)
-        .fullScreenCover(isPresented: $player.isVideoSheetPresented) {
+        .fullScreenCover(isPresented: $player.isVideoSheetPresented, onDismiss: {
+            if selectedTab == .shorts && !shortsController.isTabActive {
+                shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+            }
+        }) {
             VideoPlayerView()
                 .environmentObject(store)
                 .environmentObject(player)

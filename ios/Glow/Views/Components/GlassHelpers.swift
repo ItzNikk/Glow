@@ -417,3 +417,44 @@ struct GlowGlassGroup<Content: View>: View {
         }
     }
 }
+
+// Track horizontal pans independently from the pager, scroll views and player tap controls.
+struct PlayerBackPan: UIGestureRecognizerRepresentable {
+    let changed: (CGFloat) -> Void
+    let ended: (Bool) -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
+        let dx = max(0, pan.translation(in: nil).x)
+        switch pan.state {
+        case .began, .changed:
+            changed(dx)
+        case .ended:
+            let width = pan.view?.bounds.width ?? 390
+            ended(dx > width * 0.26 || (dx > 26 && pan.velocity(in: nil).x > 540))
+        case .cancelled, .failed:
+            ended(false)
+        default: break
+        }
+    }
+
+    @MainActor final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            guard let pan = gesture as? UIPanGestureRecognizer else { return false }
+            let v = pan.velocity(in: nil)
+            return v.x > abs(v.y) * 1.2
+        }
+
+        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
+    }
+}

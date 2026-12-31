@@ -136,7 +136,7 @@ struct VideoPlayerView: View {
                 }
                 .background(showFull ? Color.black : Color(.systemBackground))
                 .contentShape(Rectangle())
-                .simultaneousGesture(backGesture(width: geo.size.width, fullscreen: showFull))
+                .gesture(backGesture(width: geo.size.width))
                 .animation(.spring(response: 0.24, dampingFraction: 0.90), value: inlinePanel)
                 .onChange(of: inlinePanel) { _, _ in
                     inlinePanelDragOffset = 0
@@ -227,29 +227,25 @@ struct VideoPlayerView: View {
         .presentationBackground(.clear)
     }
 
-    private func backGesture(width: CGFloat, fullscreen: Bool) -> some Gesture {
-        DragGesture(minimumDistance: 10, coordinateSpace: .global)
-            .onChanged { value in
-                guard !fullscreen, !isScreenLocked, !isScrubbing, dragOffsetY == 0,
-                      value.translation.width > abs(value.translation.height) * 1.4 else { return }
-                backOffset = min(width, value.translation.width)
-            }
-            .onEnded { value in
-                guard backOffset > 0 else { return }
-                let close = value.translation.width > width * 0.32 || value.predictedEndTranslation.width > width * 0.55
-                if close && inlinePanel == .none {
-                    withAnimation(.easeOut(duration: 0.17)) { backOffset = width } completion: {
-                        var transaction = Transaction()
-                        transaction.disablesAnimations = true
-                        withTransaction(transaction) { player.isVideoSheetPresented = false }
-                    }
-                } else {
-                    withAnimation(.snappy) {
-                        backOffset = 0
-                        if close { inlinePanel = .none }
-                    }
+    private func backGesture(width: CGFloat) -> PlayerBackPan {
+        PlayerBackPan { distance in
+            guard !isScreenLocked, !isScrubbing, dragOffsetY == 0 else { return }
+            backOffset = min(width, distance)
+        } ended: { commit in
+            guard backOffset > 0 else { return }
+            if commit && inlinePanel == .none && !isScreenLocked && !isScrubbing {
+                withAnimation(.easeOut(duration: 0.17)) { backOffset = width } completion: {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { player.isVideoSheetPresented = false }
+                }
+            } else {
+                withAnimation(.snappy) {
+                    backOffset = 0
+                    if commit { inlinePanel = .none }
                 }
             }
+        }
     }
 
     // MARK: - Video Viewport with Overlay Controls, Gestures & Thin Red Timeline
@@ -428,7 +424,7 @@ struct VideoPlayerView: View {
                     }
                     .buttonStyle(.plain)
                 }
-            } else if controlsVisible {
+            } else if controlsVisible && player.errorMessage == nil {
                 overlayControls(isFull: isFull)
                     .transition(.opacity)
             }

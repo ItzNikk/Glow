@@ -185,6 +185,7 @@ final class GlowPlayerManager: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var auxiliaryTask: Task<Void, Never>?
     private var currentLoadToken = UUID()
+    private var startupWatch: Task<Void, Never>?
     private var streamRetryCount = 0
     private var triedStreamOptionIDs: Set<String> = []
     private var failedClientNames: Set<String> = []
@@ -516,7 +517,7 @@ final class GlowPlayerManager: ObservableObject {
         selectedQuality = nil
         errorMessage = nil
         isUsingWebFallback = false
-        canUseWebFallback = false
+        canUseWebFallback = !video.isMusic
         isLoading = true
         currentTime = 0
         duration = Double(video.durationSeconds)
@@ -797,7 +798,7 @@ final class GlowPlayerManager: ObservableObject {
            let matchedMP4 = availableVideo.first(where: { !$0.isHLS && $0.height <= cap.maxHeight }) {
             return matchedMP4
         }
-        return availableVideo.first ?? availableAudio.first
+        return availableVideo.first
     }
 
     private func prefetchNextMusicTrackIfNeeded(token: UUID) {
@@ -827,6 +828,7 @@ final class GlowPlayerManager: ObservableObject {
         activeSeekToken = nil
         activeSeekTarget = nil
         let loadToken = token ?? currentLoadToken
+        startupWatch?.cancel()
         var options: [String: Any] = [:]
         if !url.isFileURL {
             options[AVURLAssetAllowsExpensiveNetworkAccessKey] = true
@@ -950,7 +952,25 @@ final class GlowPlayerManager: ObservableObject {
         }
         isPlaying = autoplay
         if autoplay {
-            player.playImmediately(atRate: Float(playbackSpeed))
+            player.play()
+            if playbackSpeed != 1 { player.rate = Float(playbackSpeed) }
+            if !url.isFileURL && !isAudioMode {
+                startupWatch = Task { [weak self, weak item] in
+                    do { try await Task.sleep(for: .seconds(9)) } catch { return }
+                    guard let self, let item, self.currentLoadToken == loadToken,
+                          self.player.currentItem === item, item.status != .failed,
+                          self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+                          let video = self.currentVideo else { return }
+                    self.statusObservation?.invalidate()
+                    self.player.pause()
+                    if self.streamRetryCount < 2 {
+                        self.streamRetryCount += 1
+                        await self.retryCurrentStream(video: video, resumeSeconds: resumeSeconds, token: loadToken)
+                    } else {
+                        self.errorMessage = "Video stalled. Try the web player."
+                    }
+                }
+            }
         } else {
             player.pause()
         }
@@ -2031,9 +2051,11 @@ final class GlowPlayerManager: ObservableObject {
         timeControlObservation?.invalidate()
         timeControlObservation = targetPlayer.observe(\.timeControlStatus, options: [.old, .new]) { [weak self, weak observed = targetPlayer] _, change in
             Task { @MainActor in
-                guard let self, self.player === observed, let newStatus = change.newValue else { return }
+                guard let self, self.player === observed, let newStatus = change.newValue,
+                      observed?.timeControlStatus == newStatus else { return }
                 switch newStatus {
                 case .playing:
+                    self.startupWatch?.cancel()
                     if !self.isPlaying {
                         self.isPlaying = true
                         self.updateNowPlayingPlaybackState()
