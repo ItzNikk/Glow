@@ -64,7 +64,7 @@ actor SponsorBlockService {
                 }
                 guard http.statusCode == 200 else { return [] }
                 let videos = try JSONDecoder().decode([HashedVideoPayload].self, from: data)
-                let parsed = videos.first(where: { $0.videoID == videoId })?.segments.compactMap { seg in
+                let parsed = videos.first(where: { $0.videoID == videoId })?.segments.compactMap { seg -> SponsorBlockSegment? in
                     guard seg.segment.count >= 2 else { return nil }
                     return SponsorBlockSegment(
                         category: seg.category,
@@ -73,7 +73,7 @@ actor SponsorBlockService {
                         uuid: seg.UUID ?? "",
                         actionType: seg.actionType ?? "skip"
                     )
-                }.sorted { $0.startSeconds < $1.startSeconds } ?? []
+                }.sorted(by: { $0.startSeconds < $1.startSeconds }) ?? []
                 self.store(segments: parsed, for: videoId)
                 return parsed
             } catch {
