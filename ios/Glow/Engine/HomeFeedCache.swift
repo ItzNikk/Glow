@@ -23,6 +23,8 @@ final class HomeFeedCache {
     private var payload = DiskPayload()
     private var activeProfileId: String = GlowProfile.defaultID
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "io.github.glow.homecache.io", qos: .utility)
+    private var pendingWriteWorkItem: DispatchWorkItem?
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
@@ -59,6 +61,8 @@ final class HomeFeedCache {
         let changed = activeProfileId != id
         activeProfileId = id
         if changed {
+            pendingWriteWorkItem?.cancel()
+            pendingWriteWorkItem = nil
             payload = DiskPayload()
         }
         lock.unlock()
@@ -74,7 +78,8 @@ final class HomeFeedCache {
     }
 
     func saveFeed(_ feed: CachedCategoryFeed, for category: HomeCategoryTab) {
-        let snapshot: Data?
+        let snapshot: DiskPayload
+        let targetURL: URL
         lock.lock()
         var trimmed = feed
         if trimmed.videos.count > 80 {
@@ -84,24 +89,29 @@ final class HomeFeedCache {
             trimmed.shorts = Array(trimmed.shorts.prefix(16))
         }
         payload.feeds[category.rawValue] = trimmed
-        snapshot = try? encoder.encode(payload)
+        snapshot = payload
+        let pid = activeProfileId
         lock.unlock()
+        targetURL = fileURLForProfile(pid)
 
-        writeAsync(snapshot)
+        scheduleWrite(snapshot: snapshot, to: targetURL)
     }
 
     func removeVideoEverywhere(videoID: String) {
-        let snapshot: Data?
+        let snapshot: DiskPayload
+        let targetURL: URL
         lock.lock()
         for key in payload.feeds.keys {
             payload.feeds[key]?.videos.removeAll(where: { $0.id == videoID })
             payload.feeds[key]?.shorts.removeAll(where: { $0.id == videoID })
             payload.feeds[key]?.subscriptionShelf.removeAll(where: { $0.id == videoID })
         }
-        snapshot = try? encoder.encode(payload)
+        snapshot = payload
+        let pid = activeProfileId
         lock.unlock()
+        targetURL = fileURLForProfile(pid)
 
-        writeAsync(snapshot)
+        scheduleWrite(snapshot: snapshot, to: targetURL)
     }
 
     func plannedQueries(maxAgeSeconds: TimeInterval = 6 * 3600) -> [String] {
@@ -114,14 +124,30 @@ final class HomeFeedCache {
     }
 
     func savePlannedQueries(_ queries: [String]) {
-        let snapshot: Data?
+        let snapshot: DiskPayload
+        let targetURL: URL
         lock.lock()
         payload.plannedQueries = Array(queries.prefix(6))
         payload.plannedAt = Date()
-        snapshot = try? encoder.encode(payload)
+        snapshot = payload
+        let pid = activeProfileId
         lock.unlock()
+        targetURL = fileURLForProfile(pid)
 
-        writeAsync(snapshot)
+        scheduleWrite(snapshot: snapshot, to: targetURL)
+    }
+
+    private func fileURLForProfile(_ pid: String) -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("GlowData", isDirectory: true)
+        let dir = pid == GlowProfile.defaultID
+            ? base
+            : base.appendingPathComponent("profiles", isDirectory: true)
+                .appendingPathComponent(pid, isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir.appendingPathComponent("home_feed_cache.json")
     }
 
     private func loadFromDisk() {
@@ -134,11 +160,17 @@ final class HomeFeedCache {
         lock.unlock()
     }
 
-    private func writeAsync(_ data: Data?) {
-        guard let data else { return }
-        let url = fileURL
-        Task.detached(priority: .utility) {
+    private func scheduleWrite(snapshot: DiskPayload, to url: URL) {
+        lock.lock()
+        pendingWriteWorkItem?.cancel()
+        let item = DispatchWorkItem {
+            let localEncoder = JSONEncoder()
+            localEncoder.dateEncodingStrategy = .iso8601
+            guard let data = try? localEncoder.encode(snapshot) else { return }
             try? data.write(to: url, options: [.atomic])
         }
+        pendingWriteWorkItem = item
+        lock.unlock()
+        ioQueue.asyncAfter(deadline: .now() + 0.25, execute: item)
     }
 }

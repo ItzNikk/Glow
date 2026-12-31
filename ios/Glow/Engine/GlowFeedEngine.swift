@@ -41,14 +41,6 @@ actor FeedRanker {
     private var isDirty = false
     private var loadedFromDisk = false
 
-    private let stopWords: Set<String> = [
-        "the", "and", "for", "with", "that", "this", "from", "you", "your", "are", "was", "were",
-        "have", "has", "had", "not", "but", "what", "all", "can", "will", "just", "more", "how",
-        "why", "who", "when", "where", "new", "official", "video", "audio", "music", "live", "full",
-        "hd", "4k", "ft", "feat", "vs", "part", "ep", "episode", "out", "now", "about", "into",
-        "over", "after", "only", "very", "best", "top", "most", "make", "made", "one", "two"
-    ]
-
     private var cacheFileURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("GlowData", isDirectory: true)
@@ -151,12 +143,15 @@ actor FeedRanker {
             let completionRatio = snapshot.completionByVideo[video.id]
             let completionRaw: Double
             if let completionRatio {
-                completionRaw = completionRatio < 0.15 ? 0.1 : (completionRatio < 0.50 ? 0.45 : 0.85)
+                // Penalize already-sampled or half-watched videos here so fresh videos win FeedRanker
+                // (partially watched videos already live in Continue Watching).
+                completionRaw = completionRatio < 0.15 ? 0.10 : (completionRatio < 0.50 ? 0.30 : 0.15)
             } else if let likes = video.likeCount, video.viewCount >= 1000 {
                 let ratio = Double(likes) / Double(video.viewCount)
-                completionRaw = min(1.0, ratio / 0.08)
-            } else if video.viewCount >= 100_000 {
-                completionRaw = 0.58
+                completionRaw = min(1.0, max(0.35, ratio / 0.08))
+            } else if video.viewCount > 0 {
+                let logViews = log10(Double(max(100, video.viewCount)))
+                completionRaw = min(0.82, max(0.32, 0.18 + (logViews * 0.09)))
             } else {
                 completionRaw = 0.42
             }
@@ -227,6 +222,18 @@ actor FeedRanker {
 
             // Post-sum penalties (applied after weighted score, per guide)
             var penaltyTotal = 0.0
+            let sessionOverlap = tokens.filter { snapshot.recentSessionTopics.contains($0) }.count
+            if sessionOverlap >= 3 {
+                penaltyTotal -= 0.08
+                signals.append(
+                    SignalContribution(
+                        name: "Session Variety",
+                        value: -0.08,
+                        detail: "Balanced to avoid repeating recent session topics"
+                    )
+                )
+            }
+
             if let shown = snapshot.impressionCounts[video.id], shown >= 1 {
                 let p = shown >= 3 ? -0.35 : (shown >= 2 ? -0.18 : -0.05)
                 penaltyTotal += p
@@ -431,26 +438,11 @@ actor FeedRanker {
     }
 
     private func extractTokens(from video: VideoItem) -> [String] {
-        var tokens = tokenize(video.title)
-        if !video.channelName.isEmpty {
-            tokens.append(contentsOf: tokenize(video.channelName).prefix(2))
-        }
-        return Array(Set(tokens))
+        GlowTextTokenizer.extractTokens(from: video)
     }
 
     private func tokenize(_ text: String) -> [String] {
-        text.lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .compactMap { raw in
-                let w = raw.trimmingCharacters(in: .whitespaces)
-                guard w.count >= 3, !stopWords.contains(w), !w.allSatisfy(\.isNumber) else { return nil }
-                for suffix in ["tions", "tion", "ings", "ing", "ments", "ment", "ness", "ers", "ies", "ed", "es", "s"] {
-                    if w.hasSuffix(suffix), w.count - suffix.count >= 3 {
-                        return String(w.dropLast(suffix.count))
-                    }
-                }
-                return w
-            }
+        GlowTextTokenizer.tokenize(text)
     }
 
     private func cosineLike(tokens: [String], vector: [String: Double], dfMap: [String: Int], docs: Double) -> Double {
@@ -461,7 +453,8 @@ actor FeedRanker {
             let df = Double(max(1, dfMap[tok] ?? 1))
             dot += weight * log(1.0 + docs / df)
         }
-        let norm = sqrt(Double(tokens.count)) * max(1.0, sqrt(vector.values.reduce(0) { $0 + $1 * $1 }))
+        let topEnergy = vector.values.sorted(by: >).prefix(12).reduce(0.0) { $0 + $1 * $1 }
+        let norm = sqrt(Double(tokens.count)) * max(1.0, sqrt(topEnergy))
         return min(1.0, dot / norm)
     }
 }
@@ -491,14 +484,15 @@ final class GlowFeedEngine {
     }
 
     func immediateQueries(for category: HomeCategoryTab, store: LocalStore, neuro: GlowNeuroEngine) -> (queries: [String], label: String) {
+        let currentYear = Calendar.current.component(.year, from: Date())
         switch category {
         case .trending: return ([], "Trending (\(store.settings.regionCode.uppercased()))")
         case .subs: return ([], "Subscriptions")
-        case .music: return (["new music official audio 2026"], "Music")
+        case .music: return (["new music official audio \(currentYear)"], "Music")
         case .live: return (["live stream now"], "Live")
         case .podcasts: return (["full podcast interview episode"], "Podcasts")
-        case .gaming: return (["gaming gameplay review 2026"], "Gaming")
-        case .tech: return (["tech review iphone ai software"], "Tech")
+        case .gaming: return (["gaming gameplay review \(currentYear)"], "Gaming")
+        case .tech: return (["tech review smartphone ai software"], "Tech")
         case .sports: return (["sports highlights match"], "Sports")
         case .home:
             if store.isIncognito {
@@ -524,7 +518,7 @@ final class GlowFeedEngine {
                 }
             } else {
                 label = "GlowNeuro"
-                let distinctTopics = Array(Set(neuro.topTopics.prefix(12).map(\.0)))
+                let distinctTopics = neuro.topTopicDisplayQueries
                 for topic in distinctTopics.shuffled().prefix(2) {
                     appendDistinct(topic)
                 }
@@ -566,7 +560,7 @@ final class GlowFeedEngine {
             var usedLower = Set<String>()
             let cachedPlanned = store.settings.appleAIEnabled ? HomeFeedCache.shared.plannedQueries() : []
             let seedPool = cachedPlanned.isEmpty
-                ? Array(Set(neuro.topTopics.prefix(12).map(\.0))).shuffled()
+                ? neuro.topTopicDisplayQueries.shuffled()
                 : cachedPlanned.shuffled()
             for item in seedPool.prefix(2) {
                 let key = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -593,7 +587,7 @@ final class GlowFeedEngine {
                 planned = (Array(blended.prefix(3)), planned.label)
             }
         }
-        let topTopics = isIncognito ? [] : neuro.topTopics.prefix(8).map(\.0)
+        let topTopics = isIncognito ? [] : neuro.topTopicDisplayQueries.prefix(8).map { $0 }
         let recentTitles = isIncognito ? [] : Array(neuro.recentWatchedTitles.prefix(10))
         let shouldPlanNextRefresh = (!isIncognito && !isManualRefresh && category == .home && store.settings.appleAIEnabled)
 
@@ -669,20 +663,88 @@ final class GlowFeedEngine {
                         case none
                     }
 
+                    actor HomeWaveCoordinator {
+                        private var pending: [(videos: [VideoItem], sourceLabel: String, continuation: String?)] = []
+                        private var emittedIDs = Set<String>()
+                        private var emittedWave1 = false
+
+                        func add(videos: [VideoItem], sourceLabel: String, continuation: String?) {
+                            guard !videos.isEmpty else { return }
+                            pending.append((videos, sourceLabel, continuation))
+                        }
+
+                        var shouldEmitWave1: Bool {
+                            !emittedWave1 && (pending.count >= 3 || (pending.count >= 2 && pending.contains { $0.sourceLabel == "Trending / Home" }))
+                        }
+
+                        func drain(markWave1: Bool) -> [(videos: [VideoItem], sourceLabel: String, continuation: String?)] {
+                            if markWave1 {
+                                guard !emittedWave1 else { return [] }
+                                emittedWave1 = true
+                            }
+                            let items = pending
+                            pending.removeAll()
+                            return items
+                        }
+
+                        var hasEmittedWave1: Bool { emittedWave1 }
+
+                        func deduplicate(_ ranked: [RankedCandidate]) -> [RankedCandidate] {
+                            ranked.filter { emittedIDs.insert($0.video.id).inserted }
+                        }
+                    }
+
+                    let waveBuffer = HomeWaveCoordinator()
+
+                    func flushWave(markWave1: Bool) async {
+                        let batches = await waveBuffer.drain(markWave1: markWave1)
+                        guard !batches.isEmpty else { return }
+                        var pool: [VideoItem] = []
+                        var seen = Set<String>()
+                        var firstContinuation: String?
+                        var dominantLabel = "For your taste"
+                        for batch in batches {
+                            if firstContinuation == nil, let tok = batch.continuation, !tok.isEmpty {
+                                firstContinuation = tok
+                            }
+                            if batch.sourceLabel.hasPrefix("Topic:") {
+                                dominantLabel = batch.sourceLabel
+                            }
+                            for video in batch.videos where seen.insert(video.id).inserted {
+                                pool.append(video)
+                            }
+                        }
+                        guard !pool.isEmpty else { return }
+                        let ranked = await FeedRanker.shared.rankWithExplanations(
+                            candidates: pool,
+                            sourceLabel: dominantLabel,
+                            snapshot: snapshot
+                        )
+                        let fresh = await waveBuffer.deduplicate(ranked)
+                        guard !fresh.isEmpty else { return }
+                        await self.storeExplanations(fresh)
+                        continuation.yield(.videosBatch(fresh.map(\.video), continuation: firstContinuation, source: markWave1 ? "wave1" : "wave2"))
+                    }
+
+                    let timerTask = Task {
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        guard !Task.isCancelled else { return }
+                        await flushWave(markWave1: true)
+                    }
+
                     await withTaskGroup(of: TaskOutcome.self) { group in
+
                         // A) Browse / trending Home feed
                         group.addTask {
                             do {
                                 let page = try await InnerTubeService.shared.fetchHomeFeedPage(topicQuery: nil, continuation: nil)
                                 guard !Task.isCancelled else { return .none }
-                                let ranked = await FeedRanker.shared.rankWithExplanations(
-                                    candidates: page.videos.filter { !$0.isShort },
-                                    sourceLabel: "Trending / Home",
-                                    snapshot: snapshot
-                                )
-                                if !ranked.isEmpty {
-                                    await self.storeExplanations(ranked)
-                                    continuation.yield(.videosBatch(ranked.map(\.video), continuation: page.continuation, source: "browse"))
+                                let items = page.videos.filter { !$0.isShort }
+                                if !items.isEmpty {
+                                    await waveBuffer.add(videos: items, sourceLabel: "Trending / Home", continuation: page.continuation)
+                                    if await waveBuffer.shouldEmitWave1 {
+                                        await flushWave(markWave1: true)
+                                    }
                                     return .ok
                                 }
                                 return .none
@@ -699,14 +761,16 @@ final class GlowFeedEngine {
                                 do {
                                     let page = try await InnerTubeService.shared.fetchSearchPage(query: q, filter: .videos, continuation: nil)
                                     guard !Task.isCancelled else { return .none }
-                                    let ranked = await FeedRanker.shared.rankWithExplanations(
-                                        candidates: page.bundle.videos.filter { !$0.isShort },
-                                        sourceLabel: isExploreQuery ? "New topic exploration" : "Topic: \(q)",
-                                        snapshot: snapshot
-                                    )
-                                    if !ranked.isEmpty {
-                                        await self.storeExplanations(ranked)
-                                        continuation.yield(.videosBatch(ranked.map(\.video), continuation: page.continuation, source: isExploreQuery ? "explore" : "search"))
+                                    let items = page.bundle.videos.filter { !$0.isShort }
+                                    if !items.isEmpty {
+                                        await waveBuffer.add(
+                                            videos: items,
+                                            sourceLabel: isExploreQuery ? "New topic exploration" : "Topic: \(q)",
+                                            continuation: page.continuation
+                                        )
+                                        if await waveBuffer.shouldEmitWave1 {
+                                            await flushWave(markWave1: true)
+                                        }
                                         return .ok
                                     }
                                     return .none
@@ -723,14 +787,12 @@ final class GlowFeedEngine {
                                 guard let next = try? await InnerTubeService.shared.fetchWatchNext(videoId: seedID),
                                       !next.related.isEmpty else { return .none }
                                 guard !Task.isCancelled else { return .none }
-                                let ranked = await FeedRanker.shared.rankWithExplanations(
-                                    candidates: next.related.filter { !$0.isShort }.prefix(10).map { $0 },
-                                    sourceLabel: "Related to recent watch",
-                                    snapshot: snapshot
-                                )
-                                if !ranked.isEmpty {
-                                    await self.storeExplanations(ranked)
-                                    continuation.yield(.videosBatch(ranked.map(\.video), continuation: nil, source: "related"))
+                                let items = Array(next.related.filter { !$0.isShort }.prefix(10))
+                                if !items.isEmpty {
+                                    await waveBuffer.add(videos: items, sourceLabel: "Related to recent watch", continuation: nil)
+                                    if await waveBuffer.shouldEmitWave1 {
+                                        await flushWave(markWave1: true)
+                                    }
                                     return .ok
                                 }
                                 return .none
@@ -744,14 +806,12 @@ final class GlowFeedEngine {
                             guard let page = try? await InnerTubeService.shared.fetchTrendingPage(regionGL: regionCode, continuation: nil),
                                   !page.videos.isEmpty else { return .none }
                             guard !Task.isCancelled else { return .none }
-                            let ranked = await FeedRanker.shared.rankWithExplanations(
-                                candidates: Array(page.videos.shuffled().prefix(5)),
-                                sourceLabel: "Trending in \(regionCode.uppercased())",
-                                snapshot: snapshot
-                            )
-                            if !ranked.isEmpty {
-                                await self.storeExplanations(ranked)
-                                continuation.yield(.videosBatch(ranked.map(\.video), continuation: nil, source: "trending"))
+                            let items = Array(page.videos.shuffled().prefix(5))
+                            if !items.isEmpty {
+                                await waveBuffer.add(videos: items, sourceLabel: "Trending in \(regionCode.uppercased())", continuation: nil)
+                                if await waveBuffer.shouldEmitWave1 {
+                                    await flushWave(markWave1: true)
+                                }
                                 return .ok
                             }
                             return .none
@@ -764,25 +824,23 @@ final class GlowFeedEngine {
                                 guard let page = try? await InnerTubeService.shared.fetchSearchPage(query: exploreQuery, filter: .videos, continuation: nil),
                                       !page.bundle.videos.isEmpty else { return .none }
                                 guard !Task.isCancelled else { return .none }
-                                let ranked = await FeedRanker.shared.rankWithExplanations(
-                                    candidates: Array(page.bundle.videos.filter { !$0.isShort }.prefix(4)),
-                                    sourceLabel: "New topic exploration",
-                                    snapshot: snapshot
-                                )
-                                if !ranked.isEmpty {
-                                    await self.storeExplanations(ranked)
-                                    continuation.yield(.videosBatch(ranked.map(\.video), continuation: nil, source: "explore"))
+                                let items = Array(page.bundle.videos.filter { !$0.isShort }.prefix(4))
+                                if !items.isEmpty {
+                                    await waveBuffer.add(videos: items, sourceLabel: "New topic exploration", continuation: nil)
+                                    if await waveBuffer.shouldEmitWave1 {
+                                        await flushWave(markWave1: true)
+                                    }
                                     return .ok
                                 }
                                 return .none
                             }
                         }
 
-                        // E) Subscribed channels shelf
+                        // E) Subscribed channels shelf + interleaved contribution to combined Home feed
                         if !subscriptions.isEmpty {
                             group.addTask {
-                                var subOk = false
                                 var hydratedInfos: [ChannelInfo] = []
+                                var perChannelVideos: [[VideoItem]] = []
                                 await withTaskGroup(of: (ChannelInfo?, [VideoItem]).self) { subGroup in
                                     for ch in subscriptions {
                                         subGroup.addTask {
@@ -795,23 +853,36 @@ final class GlowFeedEngine {
                                         guard !Task.isCancelled else { break }
                                         if let info { hydratedInfos.append(info) }
                                         if !batch.isEmpty {
-                                            subOk = true
-                                            let ranked = await FeedRanker.shared.rankWithExplanations(
-                                                candidates: batch,
-                                                sourceLabel: "Subscriptions",
-                                                snapshot: snapshot
-                                            )
-                                            await self.storeExplanations(ranked)
-                                            let vids = ranked.map(\.video)
-                                            continuation.yield(.subscriptionShelfBatch(vids))
-                                            continuation.yield(.videosBatch(vids, continuation: nil, source: "subs"))
+                                            perChannelVideos.append(batch)
                                         }
                                     }
                                 }
                                 if !hydratedInfos.isEmpty {
                                     await LocalStore.shared.updateChannelInfoBatch(hydratedInfos)
                                 }
-                                return subOk ? .ok : .none
+                                guard !perChannelVideos.isEmpty else { return .none }
+                                // Interleave round-robin across channels so no single creator dominates the shelf.
+                                var interleaved: [VideoItem] = []
+                                var idx = 0
+                                while interleaved.count < 16 {
+                                    var addedAny = false
+                                    for list in perChannelVideos where idx < list.count {
+                                        interleaved.append(list[idx])
+                                        addedAny = true
+                                    }
+                                    if !addedAny { break }
+                                    idx += 1
+                                }
+                                let rankedSubs = await FeedRanker.shared.rankWithExplanations(
+                                    candidates: interleaved,
+                                    sourceLabel: "Subscriptions",
+                                    snapshot: snapshot
+                                )
+                                await self.storeExplanations(rankedSubs)
+                                let vids = rankedSubs.map(\.video)
+                                continuation.yield(.subscriptionShelfBatch(vids))
+                                await waveBuffer.add(videos: Array(vids.prefix(8)), sourceLabel: "Subscriptions", continuation: nil)
+                                return .ok
                             }
                         }
 
@@ -840,6 +911,12 @@ final class GlowFeedEngine {
                                 break
                             }
                         }
+                    }
+
+                    timerTask.cancel()
+                    if !Task.isCancelled {
+                        let isFirst = !(await waveBuffer.hasEmittedWave1)
+                        await flushWave(markWave1: isFirst)
                     }
 
                     if shouldPlanNextRefresh && !Task.isCancelled {
@@ -929,7 +1006,7 @@ final class GlowFeedEngine {
 
         // Build taste-matched Shorts query (top learned topic + recent search + general fallback)
         var tasteQueries: [String] = []
-        let topTopicList = neuro.topTopics.prefix(10).map(\.0)
+        let topTopicList = neuro.topTopicDisplayQueries.prefix(10).map { $0 }
         if !topTopicList.isEmpty {
             let topic = topTopicList[pageIndex % topTopicList.count]
             tasteQueries.append("\(topic) #shorts")
@@ -1097,6 +1174,7 @@ final class GlowFeedEngine {
         neuro: GlowNeuroEngine,
         isIncognito: Bool
     ) -> [String] {
+        let currentYear = Calendar.current.component(.year, from: Date())
         switch category {
         case .trending:
             let regionName = GlowRegions.displayName(for: store.settings.regionCode)
@@ -1105,22 +1183,22 @@ final class GlowFeedEngine {
             guard !isIncognito else { return [] }
             return store.subscriptions.map { $0.name }.filter { !$0.isEmpty }
         case .music:
-            return ["top music hits 2026", "indie pop official audio", "hip hop new releases", "electronic chill music", "rock classics official", "acoustic live sessions"]
+            return ["top music hits \(currentYear)", "indie pop official audio", "hip hop new releases", "electronic chill music", "rock classics official", "acoustic live sessions"]
         case .live:
             return ["live stream now", "live news 24/7", "lofi live radio", "gaming live stream", "music live stream"]
         case .podcasts:
-            return ["full podcast episode", "interview podcast 2026", "tech podcast", "science podcast", "history podcast"]
+            return ["full podcast episode", "interview podcast \(currentYear)", "tech podcast", "science podcast", "history podcast"]
         case .gaming:
-            return ["gaming gameplay 2026", "video game review", "esports highlights", "indie game showcase", "speedrun world record"]
+            return ["gaming gameplay \(currentYear)", "video game review", "esports highlights", "indie game showcase", "speedrun world record"]
         case .tech:
-            return ["tech review 2026", "iphone ios tips", "ai news explained", "software engineering", "hardware teardown"]
+            return ["tech review \(currentYear)", "iphone ios tips", "ai news explained", "software engineering", "hardware teardown"]
         case .sports:
             return ["sports highlights", "football highlights", "basketball highlights", "formula 1 highlights", "tennis highlights"]
         case .home:
             var pool: [String] = []
             if !isIncognito {
                 pool.append(contentsOf: HomeFeedCache.shared.plannedQueries())
-                pool.append(contentsOf: neuro.topTopics.prefix(12).map { "\($0.0) new" })
+                pool.append(contentsOf: neuro.topTopicDisplayQueries.prefix(10).map { "\($0) new" })
                 pool.append(contentsOf: store.recentSearches.prefix(8))
             }
             pool.append(contentsOf: explorationTopics)

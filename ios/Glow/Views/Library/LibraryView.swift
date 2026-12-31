@@ -14,8 +14,7 @@ struct LibraryView: View {
     }
 
     @State private var selectedFilter: LibraryFilter = .all
-    @State private var showNewPlaylistAlert = false
-    @State private var newPlaylistName = ""
+    @State private var showPlaylistNameSheet = false
     @State private var showProfileSwitcher = false
 
     var body: some View {
@@ -67,12 +66,8 @@ struct LibraryView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .alert("New Playlist", isPresented: $showNewPlaylistAlert) {
-            TextField("Playlist name", text: $newPlaylistName)
-            Button("Create") {
-                store.createPlaylist(name: newPlaylistName)
-            }
-            Button("Cancel", role: .cancel) {}
+        .sheet(isPresented: $showPlaylistNameSheet) {
+            PlaylistNameSheet(title: "New Playlist")
         }
     }
 
@@ -252,8 +247,7 @@ struct LibraryView: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        newPlaylistName = ""
-                        showNewPlaylistAlert = true
+                        showPlaylistNameSheet = true
                     } label: {
                         Label("New Playlist", systemImage: "plus")
                             .font(.subheadline.weight(.semibold))

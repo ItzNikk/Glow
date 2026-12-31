@@ -5,6 +5,7 @@ struct ChannelView: View {
     let fallbackName: String
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var store: LocalStore
 
     @Namespace private var tabUnderlineNS
@@ -17,6 +18,8 @@ struct ChannelView: View {
     @State private var tab: ChannelTab = .videos
     @State private var sortOrder: SortOrder = .latest
     @State private var expandDescription = false
+    @State private var tabDragOffset: CGFloat = 0
+    @State private var isSwipingTabs: Bool = false
     @State private var isLoading = false
     @State private var isLoadingShorts = false
     @State private var loadedShorts = false
@@ -81,140 +84,161 @@ struct ChannelView: View {
                         sortPillsBar
                     }
 
-                    if isLoading && data == nil {
-                        ProgressView("Loading channel…")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 48)
-                    } else if let errorMessage, data == nil {
-                        ContentUnavailableView(
-                            "Couldn't Load Channel",
-                            systemImage: "person.crop.circle.badge.exclamationmark",
-                            description: Text(errorMessage)
-                        )
-                    } else if data != nil {
-                        switch tab {
-                        case .home:
-                            if let featured {
-                                if featured.isEmpty {
-                                    ContentUnavailableView("No featured videos", systemImage: "play.rectangle")
-                                } else {
-                                    ForEach(featured) { video in
-                                        VideoCardView(video: video, edgeToEdge: true)
-                                    }
-                                }
-                            } else {
-                                ProgressView("Loading featured videos?")
-                                    .frame(maxWidth: .infinity)
-                                    .task {
-                                        let page = try? await InnerTubeService.shared.fetchChannel(
-                                            channelId: channelId, fallbackName: fallbackName, home: true
-                                        )
-                                        if !Task.isCancelled { featured = page?.videos ?? [] }
-                                    }
-                            }
-                        case .videos:
-                            if displayedVideos.isEmpty {
-                                ContentUnavailableView(
-                                    "No Videos",
-                                    systemImage: "play.rectangle",
-                                    description: Text("This channel hasn't posted videos yet.")
-                                )
-                                .padding(.vertical, 36)
-                            } else {
-                                ForEach(displayedVideos) { v in
-                                    VideoCardView(video: v, edgeToEdge: true)
-                                }
-                            }
-                        case .shorts:
-                            if isLoadingShorts {
-                                ProgressView("Loading Shorts…")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 48)
-                            } else if displayedShorts.isEmpty {
-                                ContentUnavailableView(
-                                    "No Shorts",
-                                    systemImage: "play.square.stack",
-                                    description: Text("This channel doesn't have any Shorts right now.")
-                                )
-                                .padding(.vertical, 36)
-                            } else {
-                                LazyVGrid(
-                                    columns: [
-                                        GridItem(.flexible(), spacing: 2),
-                                        GridItem(.flexible(), spacing: 2),
-                                        GridItem(.flexible(), spacing: 2)
-                                    ],
-                                    spacing: 2
-                                ) {
-                                    ForEach(displayedShorts) { s in
-                                        CompactShortTile(video: s, queue: displayedShorts)
-                                    }
-                                }
-                            }
-                        case .live:
-                            if isLoadingLive {
-                                ProgressView("Loading Live streams…")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 48)
-                            } else if displayedLive.isEmpty {
-                                ContentUnavailableView(
-                                    "No Live Streams",
-                                    systemImage: "dot.radiowaves.left.and.right",
-                                    description: Text("This channel doesn't have any live or past streams.")
-                                )
-                                .padding(.vertical, 36)
-                            } else {
-                                ForEach(displayedLive) { v in
-                                    VideoCardView(video: v, edgeToEdge: true)
-                                }
-                            }
-                        case .playlists:
-                            if isLoadingPlaylists {
-                                ProgressView("Loading Playlists…")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 48)
-                            } else if playlistItems.isEmpty {
-                                ContentUnavailableView(
-                                    "No Playlists",
-                                    systemImage: "list.bullet.rectangle",
-                                    description: Text("This channel doesn't have any public playlists.")
-                                )
-                                .padding(.vertical, 36)
-                            } else {
-                                ForEach(playlistItems) { pl in
-                                    NavigationLink(value: AppRoute.playlist(pl.id, pl.title)) {
-                                        HStack(spacing: 12) {
-                                            AsyncThumbView(url: URL(string: pl.thumbnailURL), cornerRadius: 10)
-                                                .frame(width: 112, height: 63)
-                                                .clipped()
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                Text(pl.title)
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(2)
-                                                Text(pl.videoCountText)
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            Spacer()
-                                            Image(systemName: "chevron.right")
-                                                .font(.caption2)
-                                                .foregroundStyle(.tertiary)
+                    Group {
+                        if isLoading && data == nil {
+                            ProgressView("Loading channel…")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 48)
+                        } else if let errorMessage, data == nil {
+                            ContentUnavailableView(
+                                "Couldn't Load Channel",
+                                systemImage: "person.crop.circle.badge.exclamationmark",
+                                description: Text(errorMessage)
+                            )
+                        } else if data != nil {
+                            switch tab {
+                            case .home:
+                                if let featured {
+                                    if featured.isEmpty {
+                                        ContentUnavailableView("No featured videos", systemImage: "play.rectangle")
+                                    } else {
+                                        ForEach(featured) { video in
+                                            VideoCardView(video: video, edgeToEdge: true)
                                         }
-                                        .padding(.horizontal, 14)
                                     }
-                                    .buttonStyle(.plain)
+                                } else {
+                                    ProgressView("Loading featured videos…")
+                                        .frame(maxWidth: .infinity)
+                                        .task {
+                                            let page = try? await InnerTubeService.shared.fetchChannel(
+                                                channelId: channelId, fallbackName: fallbackName, home: true
+                                            )
+                                            if !Task.isCancelled { featured = page?.videos ?? [] }
+                                        }
+                                }
+                            case .videos:
+                                if displayedVideos.isEmpty {
+                                    ContentUnavailableView(
+                                        "No Videos",
+                                        systemImage: "play.rectangle",
+                                        description: Text("This channel hasn't posted videos yet.")
+                                    )
+                                    .padding(.vertical, 36)
+                                } else {
+                                    ForEach(displayedVideos) { v in
+                                        VideoCardView(video: v, edgeToEdge: true)
+                                    }
+                                }
+                            case .shorts:
+                                if isLoadingShorts {
+                                    ProgressView("Loading Shorts…")
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 48)
+                                } else if displayedShorts.isEmpty {
+                                    ContentUnavailableView(
+                                        "No Shorts",
+                                        systemImage: "play.square.stack",
+                                        description: Text("This channel doesn't have any Shorts right now.")
+                                    )
+                                    .padding(.vertical, 36)
+                                } else {
+                                    LazyVGrid(
+                                        columns: [
+                                            GridItem(.flexible(), spacing: 2),
+                                            GridItem(.flexible(), spacing: 2),
+                                            GridItem(.flexible(), spacing: 2)
+                                        ],
+                                        spacing: 2
+                                    ) {
+                                        ForEach(displayedShorts) { s in
+                                            CompactShortTile(video: s, queue: displayedShorts)
+                                        }
+                                    }
+                                }
+                            case .live:
+                                if isLoadingLive {
+                                    ProgressView("Loading Live streams…")
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 48)
+                                } else if displayedLive.isEmpty {
+                                    ContentUnavailableView(
+                                        "No Live Streams",
+                                        systemImage: "dot.radiowaves.left.and.right",
+                                        description: Text("This channel doesn't have any live or past streams.")
+                                    )
+                                    .padding(.vertical, 36)
+                                } else {
+                                    ForEach(displayedLive) { v in
+                                        VideoCardView(video: v, edgeToEdge: true)
+                                    }
+                                }
+                            case .playlists:
+                                if isLoadingPlaylists {
+                                    ProgressView("Loading Playlists…")
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 48)
+                                } else if playlistItems.isEmpty {
+                                    ContentUnavailableView(
+                                        "No Playlists",
+                                        systemImage: "list.bullet.rectangle",
+                                        description: Text("This channel doesn't have any public playlists.")
+                                    )
+                                    .padding(.vertical, 36)
+                                } else {
+                                    ForEach(playlistItems) { pl in
+                                        NavigationLink(value: AppRoute.playlist(pl.id, pl.title)) {
+                                            HStack(spacing: 12) {
+                                                AsyncThumbView(url: URL(string: pl.thumbnailURL), cornerRadius: 10)
+                                                    .frame(width: 112, height: 63)
+                                                    .clipped()
+                                                VStack(alignment: .leading, spacing: 3) {
+                                                    Text(pl.title)
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(2)
+                                                    Text(pl.videoCountText)
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                                Spacer()
+                                                Image(systemName: "chevron.right")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                            .padding(.horizontal, 14)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
                             }
                         }
                     }
+                    .offset(x: reduceMotion ? 0 : tabDragOffset)
+                    .allowsHitTesting(!isSwipingTabs)
                 }
                 .padding(.bottom, 100)
-                .animation(.easeOut(duration: 0.18), value: tab)
-                .animation(.easeOut(duration: 0.18), value: sortOrder)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: sortOrder)
             }
             .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
-            .simultaneousGesture(tabSwipeGesture)
+            .background(
+                ChannelTabSwipeHost(
+                    canSwipeLeft: canSwipeToNextTab,
+                    canSwipeRight: canSwipeToPreviousTab,
+                    onDragChanged: { offset in
+                        isSwipingTabs = true
+                        tabDragOffset = offset
+                    },
+                    onSwipeCommit: { direction in
+                        commitTabSwipe(direction: direction)
+                    },
+                    onSwipeCancel: {
+                        isSwipingTabs = false
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0)) {
+                            tabDragOffset = 0
+                        }
+                    }
+                )
+            )
         }
         .toolbar(.hidden, for: .navigationBar)
         .enableInteractivePopGesture()
@@ -234,21 +258,42 @@ struct ChannelView: View {
         }
     }
 
-    private var tabSwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 24, coordinateSpace: .local)
-            .onEnded { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
-                guard value.startLocation.x > 24, abs(dx) > 56, abs(dx) > abs(dy) * 1.35 else { return }
-                let allTabs = ChannelTab.allCases
-                guard let idx = allTabs.firstIndex(of: tab) else { return }
-                let nextIdx = dx < 0 ? idx + 1 : idx - 1
-                guard allTabs.indices.contains(nextIdx) else { return }
-                GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                withAnimation(.easeOut(duration: 0.18)) {
-                    tab = allTabs[nextIdx]
-                }
+    private var canSwipeToNextTab: Bool {
+        let allTabs = ChannelTab.allCases
+        guard let idx = allTabs.firstIndex(of: tab) else { return false }
+        return idx + 1 < allTabs.count
+    }
+
+    private var canSwipeToPreviousTab: Bool {
+        let allTabs = ChannelTab.allCases
+        guard let idx = allTabs.firstIndex(of: tab) else { return false }
+        return idx > 0
+    }
+
+    private func commitTabSwipe(direction: Int) {
+        let allTabs = ChannelTab.allCases
+        guard let idx = allTabs.firstIndex(of: tab) else {
+            isSwipingTabs = false
+            tabDragOffset = 0
+            return
+        }
+        let nextIdx = idx + direction
+        guard allTabs.indices.contains(nextIdx) else {
+            isSwipingTabs = false
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0)) {
+                tabDragOffset = 0
             }
+            return
+        }
+        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+        isSwipingTabs = false
+        if !reduceMotion {
+            tabDragOffset = CGFloat(direction) * 38
+        }
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24, extraBounce: 0)) {
+            tab = allTabs[nextIdx]
+            tabDragOffset = 0
+        }
     }
 
     // MARK: - Top Navigation Bar (matches YouTube channel screens)
@@ -430,7 +475,7 @@ struct ChannelView: View {
                     Button {
                         if tab != t {
                             GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                            withAnimation(.easeOut(duration: 0.18)) {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0)) {
                                 tab = t
                             }
                         }
@@ -593,9 +638,186 @@ private struct CompactShortTile: View {
                         .frame(width: cardGeo.size.width, height: cardGeo.size.height)
                         .clipped()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.glowScrollSafe)
                 }
             }
             .clipped()
+    }
+}
+
+/// UIKit pan recognizer host for Channel tab swiping (`cancelsTouchesInView = true`) so horizontal
+/// swipes immediately cancel child card/tile taps and coordinate cleanly with predictive back.
+private struct ChannelTabSwipeHost: UIViewRepresentable {
+    let canSwipeLeft: Bool
+    let canSwipeRight: Bool
+    let onDragChanged: (CGFloat) -> Void
+    let onSwipeCommit: (Int) -> Void
+    let onSwipeCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            canSwipeLeft: canSwipeLeft,
+            canSwipeRight: canSwipeRight,
+            onDragChanged: onDragChanged,
+            onSwipeCommit: onSwipeCommit,
+            onSwipeCancel: onSwipeCancel
+        )
+    }
+
+    func makeUIView(context: Context) -> HostView {
+        let view = HostView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.coordinator = context.coordinator
+        context.coordinator.hostView = view
+        return view
+    }
+
+    func updateUIView(_ uiView: HostView, context: Context) {
+        context.coordinator.canSwipeLeft = canSwipeLeft
+        context.coordinator.canSwipeRight = canSwipeRight
+        context.coordinator.onDragChanged = onDragChanged
+        context.coordinator.onSwipeCommit = onSwipeCommit
+        context.coordinator.onSwipeCancel = onSwipeCancel
+        context.coordinator.attachIfNeeded()
+    }
+
+    static func dismantleUIView(_ uiView: HostView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class HostView: UIView {
+        weak var coordinator: Coordinator?
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            coordinator?.attachIfNeeded()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            coordinator?.attachIfNeeded()
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var canSwipeLeft: Bool
+        var canSwipeRight: Bool
+        var onDragChanged: (CGFloat) -> Void
+        var onSwipeCommit: (Int) -> Void
+        var onSwipeCancel: () -> Void
+
+        weak var hostView: UIView?
+        private weak var attachedView: UIView?
+        private var panRecognizer: UIPanGestureRecognizer?
+
+        init(
+            canSwipeLeft: Bool,
+            canSwipeRight: Bool,
+            onDragChanged: @escaping (CGFloat) -> Void,
+            onSwipeCommit: @escaping (Int) -> Void,
+            onSwipeCancel: @escaping () -> Void
+        ) {
+            self.canSwipeLeft = canSwipeLeft
+            self.canSwipeRight = canSwipeRight
+            self.onDragChanged = onDragChanged
+            self.onSwipeCommit = onSwipeCommit
+            self.onSwipeCancel = onSwipeCancel
+        }
+
+        func attachIfNeeded() {
+            guard let hostView else { return }
+            let target = enclosingViewControllerView(from: hostView) ?? hostView.superview
+            guard let target, attachedView !== target else { return }
+            detach()
+
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.name = "GlowChannelTabSwipe"
+            pan.cancelsTouchesInView = true
+            pan.delaysTouchesBegan = false
+            pan.maximumNumberOfTouches = 1
+            pan.delegate = self
+            target.addGestureRecognizer(pan)
+            attachedView = target
+            panRecognizer = pan
+        }
+
+        private func enclosingViewControllerView(from view: UIView) -> UIView? {
+            var responder: UIResponder? = view.next
+            while let current = responder {
+                if let vc = current as? UIViewController {
+                    return vc.view
+                }
+                responder = current.next
+            }
+            return nil
+        }
+
+        func detach() {
+            if let pan = panRecognizer, let view = attachedView {
+                view.removeGestureRecognizer(pan)
+            }
+            panRecognizer = nil
+            attachedView = nil
+        }
+
+        @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+            guard let hostView else { return }
+            let dx = pan.translation(in: hostView).x
+            switch pan.state {
+            case .began, .changed:
+                let clamped = max(-88, min(88, dx * 0.28))
+                onDragChanged(clamped)
+            case .ended:
+                let vx = pan.velocity(in: hostView).x
+                if abs(dx) > 50 || abs(dx + vx * 0.15) > 84 {
+                    onSwipeCommit(dx < 0 ? 1 : -1)
+                } else {
+                    onSwipeCancel()
+                }
+            case .cancelled, .failed:
+                onSwipeCancel()
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let hostView,
+                  let target = attachedView else {
+                return false
+            }
+            let locationInHost = pan.location(in: hostView)
+            guard hostView.bounds.contains(locationInHost), locationInHost.x >= 36 else {
+                return false
+            }
+            let velocity = pan.velocity(in: target)
+            guard abs(velocity.x) > abs(velocity.y) * 1.25 else {
+                return false
+            }
+            if velocity.x > 0 && !canSwipeRight { return false }
+            if velocity.x < 0 && !canSwipeLeft { return false }
+
+            // Allow horizontal scroll bars (tab strip / sort pills) to scroll normally.
+            let pointInTarget = pan.location(in: target)
+            var hit = target.hitTest(pointInTarget, with: nil)
+            while let current = hit {
+                if let scrollView = current as? UIScrollView,
+                   scrollView.contentSize.width > scrollView.bounds.width + 1 {
+                    return false
+                }
+                if current === target { break }
+                hit = current.superview
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
     }
 }

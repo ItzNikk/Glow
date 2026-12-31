@@ -211,6 +211,7 @@ struct ProfileSwitcherSheet: View {
                 }
             }
             .navigationTitle(title)
+            .keyboardControls()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

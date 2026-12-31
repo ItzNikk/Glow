@@ -132,6 +132,7 @@ struct SearchView: View {
             .glowProgressiveEdgeBlur(.bottom, enabled: store.settings.progressiveBlurEnabled)
         }
         .toolbar(.hidden, for: .navigationBar)
+        .keyboardControls()
         .navigationDestination(item: $selectedMusicArtist) { artist in
             MusicArtistView(
                 artistId: artist.id,
@@ -733,7 +734,9 @@ struct SearchView: View {
     }
 
     private func musicRow(_ video: VideoItem) -> some View {
-        Button {
+        let isCurrent = player.currentVideo?.id == video.id
+        let isFav = store.isFavorite(video.id)
+        return Button {
             player.playMusic(video, inQueue: results.videos)
         } label: {
             HStack(spacing: 12) {
@@ -742,8 +745,8 @@ struct SearchView: View {
                     .clipped()
                 VStack(alignment: .leading, spacing: 3) {
                     Text(video.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .font(.subheadline.weight(isCurrent ? .bold : .semibold))
+                        .foregroundStyle(isCurrent ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
                         .lineLimit(1)
                     Text(video.channelName)
                         .font(.caption)
@@ -751,9 +754,15 @@ struct SearchView: View {
                         .lineLimit(1)
                 }
                 Spacer()
-                Text(video.durationText)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if isCurrent {
+                    Image(systemName: player.isPlaying ? "waveform" : "pause.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.tint)
+                } else {
+                    Text(video.durationText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal)
             .contentShape(Rectangle())
@@ -769,6 +778,14 @@ struct SearchView: View {
                 var song = video
                 song.isMusic = true
                 player.enqueue([song])
+            }
+            Button(
+                isFav ? "Unlike" : "Like",
+                systemImage: isFav ? "heart.slash" : "heart"
+            ) {
+                var song = video
+                song.isMusic = true
+                store.toggleFavorite(song)
             }
             if !video.channelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button("View artist", systemImage: "music.mic") {

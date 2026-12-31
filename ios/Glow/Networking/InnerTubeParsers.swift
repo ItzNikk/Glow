@@ -33,19 +33,28 @@ enum InnerTubeParsers {
             return normalizeURL(best)
         }
         if !fallbackVideoId.isEmpty {
-            return "https://i.ytimg.com/vi/\(fallbackVideoId)/hqdefault.jpg"
+            return "https://i.ytimg.com/vi/\(fallbackVideoId)/hq720.jpg"
         }
         return ""
     }
 
     private static func pickBestThumbnail(_ list: [[String: Any]]) -> String? {
         guard !list.isEmpty else { return nil }
-        let sorted = list.sorted { a, b in
-            let wa = (a["width"] as? Int) ?? 0
-            let wb = (b["width"] as? Int) ?? 0
-            return wa < wb
+        var bestURL: String?
+        var bestPixels = -1
+        var bestWidth = -1
+        for entry in list {
+            guard let url = entry["url"] as? String, !url.isEmpty else { continue }
+            let w = (entry["width"] as? NSNumber)?.intValue ?? 0
+            let h = (entry["height"] as? NSNumber)?.intValue ?? 0
+            let pixels = (w > 0 && h > 0) ? (w * h) : w
+            if pixels >= bestPixels && w >= bestWidth {
+                bestPixels = pixels
+                bestWidth = w
+                bestURL = url
+            }
         }
-        return sorted.last?["url"] as? String
+        return bestURL ?? (list.last?["url"] as? String)
     }
 
     static func normalizeURL(_ url: String) -> String {
@@ -299,12 +308,14 @@ enum InnerTubeParsers {
         }
 
         let thumb = bestThumbnail(
-            from: firstNode(in: obj, path: ["contentImage", "thumbnailViewModel", "image"]),
+            from: firstNode(in: obj, path: ["contentImage", "thumbnailViewModel", "image"])
+                ?? firstNode(in: obj, path: ["contentImage", "collectionThumbnailViewModel", "primaryThumbnail", "thumbnailViewModel", "image"]),
             fallbackVideoId: contentId
         )
 
         var durationText = ""
         var isLive = false
+        var hasShortsOverlay = false
         if let overlays = firstNode(in: obj, path: ["contentImage", "thumbnailViewModel", "overlays"]) as? [[String: Any]] {
             for overlay in overlays {
                 if let badges = firstNode(in: overlay, path: ["thumbnailBottomOverlayViewModel", "badges"]) as? [[String: Any]] {
@@ -312,6 +323,8 @@ enum InnerTubeParsers {
                         if let t = firstString(in: badge, path: ["thumbnailBadgeViewModel", "text"]) {
                             if t.uppercased().contains("LIVE") {
                                 isLive = true
+                            } else if t.uppercased() == "SHORTS" {
+                                hasShortsOverlay = true
                             } else {
                                 durationText = t
                             }
@@ -330,7 +343,8 @@ enum InnerTubeParsers {
         )
 
         let durationSeconds = GlowFormat.parseDuration(durationText)
-        let isShort = contentType.contains("SHORT")
+        let hasReelEndpoint = firstString(in: obj, path: ["rendererContext", "commandContext", "onTap", "innertubeCommand", "reelWatchEndpoint", "videoId"]) != nil
+        let isShort = contentType.contains("SHORT") || hasShortsOverlay || hasReelEndpoint
 
         return VideoItem(
             id: contentId,

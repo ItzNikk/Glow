@@ -33,7 +33,7 @@ No Google account is required, no ads are served, and all history, subscriptions
 - **Local upload notifications** via `BGAppRefreshTask` and `UserNotifications`.
 
 ### Native iOS Design
-- Built for **iOS 18.0+** with native **iOS 26+ Liquid Glass** navigation and floating controls where available, and clean flat surfaces for content.
+- Built for **iOS 26.0+** with native **iOS 26+ Liquid Glass** navigation and floating controls where available, and clean flat surfaces for content.
 - Single-tap **Home** to scroll to the top; double-tap **Home** to scroll to the top and refresh.
 - Keyboard auto-focus on **Search**, and swipe-back gestures throughout the app.
 
@@ -41,7 +41,7 @@ No Google account is required, no ads are served, and all history, subscriptions
 
 ## Requirements
 
-- **Runtime:** iOS 18.0 or later (iPadOS supported). Liquid Glass chrome activates automatically on iOS 26+. Apple Intelligence summarization requires a supported device with `FoundationModels` enabled.
+- **Runtime:** iOS 26.0 or later (iPadOS supported). Liquid Glass chrome activates automatically on iOS 26+. Apple Intelligence summarization requires a supported device with `FoundationModels` enabled.
 - **Build:** macOS with Xcode 26+ (or Xcode 27+), `xcodegen`. No CocoaPods or Swift Package Manager dependencies.
 
 ---

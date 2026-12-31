@@ -103,7 +103,7 @@ struct VideoCardView: View {
                     )
                     .clipShape(RoundedRectangle(cornerRadius: edgeToEdge ? 0 : 12, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.glowScrollSafe)
 
             HStack(alignment: .top, spacing: 11) {
                 tappableChannelAvatar(size: 36)
@@ -122,7 +122,7 @@ struct VideoCardView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.glowScrollSafe)
 
                     channelAndStatsLine
                 }
@@ -171,7 +171,7 @@ struct VideoCardView: View {
                 .frame(width: 144, height: 81)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.glowScrollSafe)
 
             VStack(alignment: .leading, spacing: 4) {
                 Button {
@@ -184,7 +184,7 @@ struct VideoCardView: View {
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.glowScrollSafe)
 
                 if !video.channelId.isEmpty {
                     NavigationLink(value: AppRoute.channel(video.channelId, video.channelName)) {
@@ -373,7 +373,7 @@ struct VideoCardView: View {
                         .layoutPriority(-1)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.glowScrollSafe)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -426,7 +426,7 @@ struct CompactVideoRow: View {
                 .frame(width: video.isMusic ? 56 : 132, height: video.isMusic ? 56 : 74)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.glowScrollSafe)
 
             VStack(alignment: .leading, spacing: 4) {
                 Button {
@@ -440,7 +440,7 @@ struct CompactVideoRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.glowScrollSafe)
 
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
                     if !video.channelId.isEmpty && !resolvedChannelName.isEmpty {
@@ -471,7 +471,7 @@ struct CompactVideoRow: View {
                                 .layoutPriority(-1)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.glowScrollSafe)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

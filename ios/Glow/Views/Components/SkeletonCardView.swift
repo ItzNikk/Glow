@@ -1,11 +1,13 @@
 import SwiftUI
+import Combine
 
 struct SkeletonCardView: View {
     var edgeToEdge: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var phase
     @State private var visible = false
-    private var pulsing: Bool { visible && !reduceMotion && phase == .active }
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var pulsing: Bool { visible && !lowPower && !reduceMotion && phase == .active }
     @State private var dimmed = false
 
     var body: some View {
@@ -30,6 +32,9 @@ struct SkeletonCardView: View {
                 Spacer(minLength: 16)
             }
             .padding(.horizontal, edgeToEdge ? 14 : 0)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         }
         .onAppear { visible = true }
         .onDisappear { visible = false }

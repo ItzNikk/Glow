@@ -1,5 +1,7 @@
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
+import ObjectiveC
 
 // MARK: - Native iOS 26 Liquid Glass & Progressive Scroll Edge Blur Helpers (with iOS 18-25 fallback)
 
@@ -80,6 +82,79 @@ extension View {
     }
 }
 
+private var glowPopDelegateKey: UInt8 = 0
+
+private final class GlowPopGestureCoordinator: NSObject, UIGestureRecognizerDelegate {
+    weak var navigationController: UINavigationController?
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let nav = navigationController,
+              nav.viewControllers.count > 1,
+              nav.transitionCoordinator == nil else {
+            return false
+        }
+        if gestureRecognizer !== nav.interactivePopGestureRecognizer,
+           let pan = gestureRecognizer as? UIPanGestureRecognizer {
+            let velocity = pan.velocity(in: pan.view)
+            guard velocity.x > 0, abs(velocity.x) > abs(velocity.y) * 1.15 else {
+                return false
+            }
+        }
+        return true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard let nav = navigationController, nav.viewControllers.count > 1 else {
+            return false
+        }
+        if gestureRecognizer !== nav.interactivePopGestureRecognizer {
+            var currentView: UIView? = touch.view
+            while let view = currentView {
+                if view is UISlider {
+                    return false
+                }
+                if let scrollView = view as? UIScrollView,
+                   scrollView.contentSize.width > scrollView.bounds.width + 1,
+                   scrollView.contentOffset.x > 1 {
+                    return false
+                }
+                currentView = view.superview
+            }
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        false
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard let nav = navigationController else { return false }
+        if gestureRecognizer === nav.interactivePopGestureRecognizer {
+            return otherGestureRecognizer.view is UIScrollView
+                || otherGestureRecognizer.name == "GlowChannelTabSwipe"
+        }
+        return false
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard let nav = navigationController else { return false }
+        if gestureRecognizer !== nav.interactivePopGestureRecognizer {
+            return otherGestureRecognizer.name == "GlowChannelTabSwipe"
+        }
+        return false
+    }
+}
+
 private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> PopGestureHostViewController {
         PopGestureHostViewController()
@@ -90,19 +165,155 @@ private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
     }
 
     final class PopGestureHostViewController: UIViewController {
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            enableGestures()
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            enableGestures()
+        }
+
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             enableGestures()
         }
 
         func enableGestures() {
-            guard let nav = navigationController, nav.viewControllers.count > 1,
-                  nav.transitionCoordinator == nil else { return }
-            nav.interactivePopGestureRecognizer?.isEnabled = true
-            nav.interactivePopGestureRecognizer?.delegate = nil
-            if #available(iOS 26.0, *) {
-                nav.interactiveContentPopGestureRecognizer?.isEnabled = true
+            guard let nav = navigationController else { return }
+            let coordinator: GlowPopGestureCoordinator
+            if let existing = objc_getAssociatedObject(nav, &glowPopDelegateKey) as? GlowPopGestureCoordinator {
+                coordinator = existing
+            } else {
+                let created = GlowPopGestureCoordinator()
+                objc_setAssociatedObject(nav, &glowPopDelegateKey, created, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+                coordinator = created
             }
+            coordinator.navigationController = nav
+
+            let canPop = nav.viewControllers.count > 1
+            nav.interactivePopGestureRecognizer?.isEnabled = canPop
+            nav.interactivePopGestureRecognizer?.delegate = coordinator
+            if #available(iOS 26.0, *) {
+                nav.interactiveContentPopGestureRecognizer?.isEnabled = canPop
+                nav.interactiveContentPopGestureRecognizer?.delegate = coordinator
+            }
+        }
+    }
+}
+
+/// Button style that only triggers when the user taps cleanly without dragging/swiping,
+/// preventing accidental video opens while scrolling or swiping horizontally.
+struct GlowScrollSafeButtonStyle: PrimitiveButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(Rectangle())
+            .overlay(ScrollSafeTapOverlay(action: { configuration.trigger() }))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { configuration.trigger() }
+    }
+}
+
+extension PrimitiveButtonStyle where Self == GlowScrollSafeButtonStyle {
+    static var glowScrollSafe: GlowScrollSafeButtonStyle { GlowScrollSafeButtonStyle() }
+}
+
+private final class StrictTapGestureRecognizer: UIGestureRecognizer {
+    private var startPoint: CGPoint = .zero
+    private let maxMovement: CGFloat = 10
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        guard touches.count == 1, let touch = touches.first else {
+            state = .failed
+            return
+        }
+        startPoint = touch.location(in: view)
+        state = .possible
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        guard state == .possible, let touch = touches.first else { return }
+        let current = touch.location(in: view)
+        if hypot(current.x - startPoint.x, current.y - startPoint.y) > maxMovement {
+            state = .failed
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        guard state == .possible, let touch = touches.first else {
+            state = .failed
+            return
+        }
+        let current = touch.location(in: view)
+        if hypot(current.x - startPoint.x, current.y - startPoint.y) <= maxMovement {
+            state = .recognized
+        } else {
+            state = .failed
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        state = .cancelled
+    }
+
+    override func reset() {
+        super.reset()
+        startPoint = .zero
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+}
+
+private struct ScrollSafeTapOverlay: UIViewRepresentable {
+    let action: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(action: action)
+    }
+
+    func makeUIView(context: Context) -> TapHostView {
+        let view = TapHostView()
+        view.backgroundColor = .clear
+        view.isAccessibilityElement = false
+        let recognizer = StrictTapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
+        recognizer.cancelsTouchesInView = false
+        recognizer.delaysTouchesBegan = false
+        recognizer.delaysTouchesEnded = false
+        recognizer.delegate = context.coordinator
+        view.addGestureRecognizer(recognizer)
+        return view
+    }
+
+    func updateUIView(_ uiView: TapHostView, context: Context) {
+        context.coordinator.action = action
+    }
+
+    final class TapHostView: UIView {}
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var action: () -> Void
+
+        init(action: @escaping () -> Void) {
+            self.action = action
+        }
+
+        @objc func handleTap(_ recognizer: StrictTapGestureRecognizer) {
+            guard recognizer.state == .recognized else { return }
+            action()
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
         }
     }
 }

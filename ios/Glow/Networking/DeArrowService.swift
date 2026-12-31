@@ -32,9 +32,12 @@ actor DeArrowService {
     }
 
     private var cache: [String: CacheEntry] = [:]
+    private var inFlight: [String: Task<DeArrowBranding?, Never>] = [:]
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 6
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.urlCache = nil
         return URLSession(configuration: cfg)
     }()
 
@@ -49,41 +52,56 @@ actor DeArrowService {
         if let entry = cache[videoId], Date().timeIntervalSince(entry.storedAt) < ttl {
             return entry.branding
         }
-        guard var comps = URLComponents(string: brandingBase) else { return nil }
-        comps.queryItems = [URLQueryItem(name: "videoID", value: videoId)]
-        guard let url = comps.url else { return nil }
-
-        do {
-            let (data, response) = try await session.data(from: url)
-            guard let http = response as? HTTPURLResponse,
-                  http.statusCode == 200 || http.statusCode == 404 else {
-                return nil
-            }
-            if http.statusCode == 404 {
-                store(videoId: videoId, branding: nil)
-                return nil
-            }
-            let payload = try JSONDecoder().decode(ResponsePayload.self, from: data)
-            let bestTitle = payload.titles?
-                .filter { ($0.original ?? false) == false && !($0.title ?? "").isEmpty && (($0.votes ?? 0) >= 0 || ($0.locked ?? false)) }
-                .sorted { ($0.locked ?? false ? 10000 : $0.votes ?? 0) > ($1.locked ?? false ? 10000 : $1.votes ?? 0) }
-                .first?.title?
-                .replacingOccurrences(of: ">", with: "")
-
-            let bestThumb = payload.thumbnails?
-                .filter { ($0.original ?? false) == false && $0.timestamp != nil && (($0.votes ?? 0) >= 0 || ($0.locked ?? false)) }
-                .sorted { ($0.locked ?? false ? 10000 : $0.votes ?? 0) > ($1.locked ?? false ? 10000 : $1.votes ?? 0) }
-                .first?.timestamp
-
-            let thumbURL = bestThumb.map { "\(thumbBase)?videoID=\(videoId)&time=\($0)" }
-            let branding = (bestTitle != nil || thumbURL != nil)
-                ? DeArrowBranding(title: bestTitle, thumbnailTimestamp: bestThumb, thumbnailURL: thumbURL)
-                : nil
-            store(videoId: videoId, branding: branding)
-            return branding
-        } catch {
-            return nil
+        if let existing = inFlight[videoId] {
+            return await existing.value
         }
+
+        let brandingBase = self.brandingBase
+        let thumbBase = self.thumbBase
+        let session = self.session
+
+        let task = Task<DeArrowBranding?, Never> {
+            guard var comps = URLComponents(string: brandingBase) else { return nil }
+            comps.queryItems = [URLQueryItem(name: "videoID", value: videoId)]
+            guard let url = comps.url else { return nil }
+
+            do {
+                let (data, response) = try await session.data(from: url)
+                guard let http = response as? HTTPURLResponse,
+                      http.statusCode == 200 || http.statusCode == 404 else {
+                    return nil
+                }
+                if http.statusCode == 404 {
+                    self.store(videoId: videoId, branding: nil)
+                    return nil
+                }
+                let payload = try JSONDecoder().decode(ResponsePayload.self, from: data)
+                let bestTitle = payload.titles?
+                    .filter { ($0.original ?? false) == false && !($0.title ?? "").isEmpty && (($0.votes ?? 0) >= 0 || ($0.locked ?? false)) }
+                    .sorted { ($0.locked ?? false ? 10000 : $0.votes ?? 0) > ($1.locked ?? false ? 10000 : $1.votes ?? 0) }
+                    .first?.title?
+                    .replacingOccurrences(of: ">", with: "")
+
+                let bestThumb = payload.thumbnails?
+                    .filter { ($0.original ?? false) == false && $0.timestamp != nil && (($0.votes ?? 0) >= 0 || ($0.locked ?? false)) }
+                    .sorted { ($0.locked ?? false ? 10000 : $0.votes ?? 0) > ($1.locked ?? false ? 10000 : $1.votes ?? 0) }
+                    .first?.timestamp
+
+                let thumbURL = bestThumb.map { "\(thumbBase)?videoID=\(videoId)&time=\($0)" }
+                let branding = (bestTitle != nil || thumbURL != nil)
+                    ? DeArrowBranding(title: bestTitle, thumbnailTimestamp: bestThumb, thumbnailURL: thumbURL)
+                    : nil
+                self.store(videoId: videoId, branding: branding)
+                return branding
+            } catch {
+                return nil
+            }
+        }
+
+        inFlight[videoId] = task
+        let result = await task.value
+        inFlight[videoId] = nil
+        return result
     }
 
     private func store(videoId: String, branding: DeArrowBranding?) {

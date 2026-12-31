@@ -28,6 +28,8 @@ struct HomeView: View {
     @State private var loadMoreTask: Task<Void, Never>?
     @State private var activeLoadID = UUID()
     @State private var didInitialLoad = false
+    @State private var isRestoredCacheStale = false
+    @State private var hasScrolledDown = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -185,6 +187,7 @@ struct HomeView: View {
                                         }
                                     }
                                     .onAppear {
+                                        if idx >= 2 { hasScrolledDown = true }
                                         prefetchUpcoming(from: idx)
                                         if idx >= max(0, videos.count - 4) {
                                             triggerLoadMoreIfNeeded()
@@ -210,6 +213,7 @@ struct HomeView: View {
                                     }
                                 }
                                 .onAppear {
+                                    if idx >= 2 { hasScrolledDown = true }
                                     prefetchUpcoming(from: idx)
                                     if idx >= max(0, videos.count - 4) {
                                         triggerLoadMoreIfNeeded()
@@ -469,7 +473,7 @@ struct HomeView: View {
                                 )
                             } label: {
                                 ZStack(alignment: .bottomLeading) {
-                                    AsyncThumbView(url: short.highResThumbnailURL, cornerRadius: 0, maxPixelSize: 480)
+                                    AsyncThumbView(url: short.highResThumbnailURL, cornerRadius: 0, maxPixelSize: 900)
                                         .frame(width: cardGeo.size.width, height: cardGeo.size.height)
                                         .clipped()
 
@@ -555,7 +559,7 @@ struct HomeView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 ZStack(alignment: .bottom) {
-                                    AsyncThumbView(url: entry.video.highResThumbnailURL, cornerRadius: 12, maxPixelSize: 480)
+                                    AsyncThumbView(url: entry.video.highResThumbnailURL, cornerRadius: 12, maxPixelSize: 640)
                                         .frame(width: 210, height: 118)
                                         .clipped()
                                     if store.settings.showWatchProgressBars {
@@ -629,7 +633,7 @@ struct HomeView: View {
                                 player.playVideo(video)
                             } label: {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 12, maxPixelSize: 480)
+                                    AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 12, maxPixelSize: 640)
                                         .frame(width: 210, height: 118)
                                         .clipped()
                                     Text(video.title)
@@ -670,6 +674,7 @@ struct HomeView: View {
     // MARK: - Progressive Cache-First Feed Loading (cancel-safe, append-only)
 
     private func restoreFromCache(for category: HomeCategoryTab) {
+        hasScrolledDown = false
         if store.isIncognito {
             videos = []
             shorts = []
@@ -678,6 +683,7 @@ struct HomeView: View {
             engineLabel = "Incognito"
             continuationToken = nil
             errorMessage = nil
+            isRestoredCacheStale = false
             return
         }
         if let cached = HomeFeedCache.shared.feed(for: category) {
@@ -685,16 +691,18 @@ struct HomeView: View {
             shorts = cached.shorts.filter { !neuro.isSuppressed(videoId: $0.id, channelId: $0.channelId) }
             if !shorts.isEmpty { player.cachedHomeShorts = shorts }
             subShelf = cached.subscriptionShelf.filter { !neuro.isSuppressed(videoId: $0.id, channelId: $0.channelId) }
-            topicLabel = cached.topicLabel
+            topicLabel = cached.topicLabel ?? neuro.topTopicDisplayQueries.first?.capitalized
             engineLabel = cached.engineLabel
             continuationToken = cached.continuationToken
             errorMessage = nil
+            isRestoredCacheStale = Date().timeIntervalSince(cached.cachedAt) > 30 * 60
         } else {
             videos = []
             shorts = []
             subShelf = []
-            topicLabel = neuro.topTopics.first?.0.capitalized
+            topicLabel = neuro.topTopicDisplayQueries.first?.capitalized
             continuationToken = nil
+            isRestoredCacheStale = false
         }
     }
 
@@ -716,11 +724,13 @@ struct HomeView: View {
             subShelf = []
             continuationToken = nil
             pagedCount = 0
+            isRestoredCacheStale = false
+            hasScrolledDown = false
         }
 
         let plan = GlowFeedEngine.shared.immediateQueries(for: category, store: store, neuro: neuro)
         engineLabel = plan.label
-        topicLabel = category == .home ? neuro.topTopics.first?.0.capitalized : nil
+        topicLabel = category == .home ? neuro.topTopicDisplayQueries.first?.capitalized : nil
 
         let stream = GlowFeedEngine.shared.streamFeed(for: category, store: store, neuro: neuro)
         feedTask = Task {
@@ -733,6 +743,8 @@ struct HomeView: View {
         loadMoreTask?.cancel()
         isLoadingMore = false
         consecutiveEmptyPages = 0
+        isRestoredCacheStale = false
+        hasScrolledDown = false
 
         let category = selectedCategory
         let loadID = UUID()
@@ -743,7 +755,7 @@ struct HomeView: View {
 
         let plan = GlowFeedEngine.shared.immediateQueries(for: category, store: store, neuro: neuro)
         engineLabel = plan.label
-        topicLabel = category == .home ? neuro.topTopics.first?.0.capitalized : nil
+        topicLabel = category == .home ? neuro.topTopicDisplayQueries.first?.capitalized : nil
 
         let stream = GlowFeedEngine.shared.streamFeed(
             for: category,
@@ -809,19 +821,34 @@ struct HomeView: View {
     private func apply(_ update: HomeFeedUpdate, category: HomeCategoryTab) {
         switch update {
         case .videosBatch(let batch, let token, _):
+            if isRestoredCacheStale && !hasScrolledDown && !videos.isEmpty {
+                let fresh = batch.filter { !neuro.isSuppressed(videoId: $0.id, channelId: $0.channelId) }
+                if !fresh.isEmpty {
+                    isRestoredCacheStale = false
+                    videos = fresh
+                    continuationToken = token
+                    pagedCount = 0
+                    neuro.recordImpressions(fresh.prefix(12).map(\.id))
+                    prefetchUpcoming(from: -1)
+                    return
+                }
+            }
             let existingIDs = Set(videos.map(\.id))
             let fresh = batch.filter {
                 !existingIDs.contains($0.id) && !neuro.isSuppressed(videoId: $0.id, channelId: $0.channelId)
             }
             if !fresh.isEmpty {
+                let wasEmpty = videos.isEmpty
                 // Append-only: never reorder cards already on screen!
                 videos.append(contentsOf: fresh)
                 neuro.recordImpressions(fresh.prefix(12).map(\.id))
+                if wasEmpty {
+                    prefetchUpcoming(from: -1)
+                }
             }
             if continuationToken == nil, let token, !token.isEmpty {
                 continuationToken = token
             }
-            persistCache(for: category)
 
         case .shortsBatch(let batch):
             let existingIDs = Set(shorts.map(\.id))
@@ -831,7 +858,12 @@ struct HomeView: View {
             if !fresh.isEmpty {
                 shorts.append(contentsOf: fresh)
                 player.cachedHomeShorts = shorts
-                persistCache(for: category)
+                let thumbURLs = fresh.prefix(4).compactMap(\.highResThumbnailURL)
+                if !thumbURLs.isEmpty {
+                    Task.detached(priority: .utility) {
+                        await GlowImageLoader.shared.prefetch(urls: thumbURLs, maxPixelSize: 900)
+                    }
+                }
                 if store.settings.showShortsShelfOnHome {
                     let topIDs = Array(shorts.prefix(3).map(\.id))
                     Task.detached(priority: .utility) {
@@ -847,7 +879,6 @@ struct HomeView: View {
             }
             if !fresh.isEmpty {
                 subShelf.append(contentsOf: fresh)
-                persistCache(for: category)
             }
 
         case .finished(let hadAnySuccess, let err):
@@ -938,13 +969,24 @@ struct HomeView: View {
     }
 
     private func prefetchUpcoming(from index: Int) {
-        let start = index + 1
+        let start = max(0, index + 1)
         guard start < videos.count else { return }
-        let end = min(videos.count, start + 4)
-        let urls = videos[start..<end].compactMap(\.highResThumbnailURL)
-        guard !urls.isEmpty else { return }
+        let end = min(videos.count, start + 6)
+        let slice = videos[start..<end]
+        let thumbURLs = slice.compactMap(\.highResThumbnailURL)
+        let avatarURLs = slice.compactMap { video -> URL? in
+            let raw = store.resolvedChannelAvatar(channelId: video.channelId, current: video.channelAvatarURL)
+            return GlowThumbnailURL.upgradeAvatarURL(raw, targetSize: 240)
+        }
+        let thumbMaxPixels = store.settings.feedDensity == .compact ? 380 : 1280
+        guard !thumbURLs.isEmpty || !avatarURLs.isEmpty else { return }
         Task.detached(priority: .utility) {
-            await GlowImageLoader.shared.prefetch(urls: urls, maxPixelSize: 640)
+            if !thumbURLs.isEmpty {
+                await GlowImageLoader.shared.prefetch(urls: thumbURLs, maxPixelSize: thumbMaxPixels)
+            }
+            if !avatarURLs.isEmpty {
+                await GlowImageLoader.shared.prefetch(urls: avatarURLs, maxPixelSize: 240)
+            }
         }
     }
 

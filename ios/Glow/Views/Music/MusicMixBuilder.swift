@@ -40,6 +40,9 @@ struct MusicMixBuilder: View {
                 Section {
                     if request != nil {
                         ProgressView("Finding songs…")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .intelligenceGlow(active: true)
                         Button("Cancel") { request = nil }
                     } else {
                         Button("Generate playlist", systemImage: "sparkles") {
@@ -79,9 +82,27 @@ struct MusicMixBuilder: View {
                     }
                     Section("\(tracks.count) songs") {
                         ForEach(tracks) { track in
-                            VStack(alignment: .leading) {
-                                Text(track.title).lineLimit(2)
-                                Text(track.channelName).font(.caption).foregroundStyle(.secondary)
+                            Button {
+                                player.playMusic(track, inQueue: tracks)
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    AsyncThumbView(url: track.highResThumbnailURL, cornerRadius: 8, maxPixelSize: 160)
+                                        .frame(width: 44, height: 44)
+                                    VStack(alignment: .leading) {
+                                        Text(track.title).lineLimit(2)
+                                        Text(track.channelName).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("Play next", systemImage: "text.insert") {
+                                    player.enqueue([track], playNext: true)
+                                }
+                                Button("Add to queue", systemImage: "text.append") {
+                                    player.enqueue([track])
+                                }
                             }
                         }
                         .onDelete { tracks.remove(atOffsets: $0) }
@@ -89,6 +110,7 @@ struct MusicMixBuilder: View {
                 }
             }
             .navigationTitle("Create playlist")
+            .keyboardControls()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Close") { dismiss() } }
             .onChange(of: store.activeProfileId) { dismiss() }
@@ -117,21 +139,31 @@ struct MusicMixBuilder: View {
         #endif
         let usedAI = !terms.isEmpty
         if terms.isEmpty { terms = [idea] }
-        var groups: [[VideoItem]] = []
-        var queries = Set<String>()
-        var missing: [String] = []
+        let count = chosen.isEmpty ? terms.count : chosen.count
+        let queries = (0..<count).map { index in
+            let language = chosen.isEmpty ? "" : chosen[index]
+            return "\(language) \(terms[index % terms.count]) songs"
+        }
+        var groups = Array(repeating: [VideoItem](), count: count)
         let taste = MusicTaste(store: store)
-        for index in 0..<(chosen.isEmpty ? terms.count : chosen.count) {
+        let batchSize = ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 2
+        for start in stride(from: 0, to: count, by: batchSize) {
             guard !Task.isCancelled, request == id else { return }
-            let language = chosen.isEmpty ? "" : chosen[index % chosen.count]
-            let query = "\(language) \(terms[chosen.isEmpty ? index : 0]) songs"
-            guard queries.insert(query).inserted else { continue }
-            let results = try? await InnerTubeService.shared.search(query: query, filter: .music)
-            let ranked = taste.rank(results?.videos.filter { !$0.id.isEmpty } ?? [], limit: 24)
-            if ranked.isEmpty && !language.isEmpty { missing.append(language) }
-            groups.append(ranked)
+            await withTaskGroup(of: (Int, [VideoItem]).self) { group in
+                for index in start..<min(count, start + batchSize) {
+                    let query = queries[index]
+                    group.addTask {
+                        let results = try? await InnerTubeService.shared.search(query: query, filter: .music)
+                        return (index, results?.videos ?? [])
+                    }
+                }
+                for await (index, videos) in group {
+                    groups[index] = taste.rank(videos.filter { !$0.id.isEmpty }, limit: 24)
+                }
+            }
         }
         guard !Task.isCancelled, request == id else { return }
+        let missing = chosen.indices.filter { groups[$0].isEmpty }.map { chosen[$0] }
         var seen = Set<String>()
         var mix: [VideoItem] = []
         var cursors = groups.map { $0.makeIterator() }

@@ -90,10 +90,167 @@ struct VideoItem: Identifiable, Hashable, Codable {
     }
 
     var highResThumbnailURL: URL? {
-        if !thumbnailURL.isEmpty, let url = URL(string: thumbnailURL) {
+        GlowThumbnailURL.upgradeVideoThumbnail(
+            thumbnailURL,
+            videoId: id,
+            isShort: isShort,
+            isMusic: isMusic
+        )
+    }
+}
+
+/// Shared YouTube / Googleusercontent thumbnail URL upgrader and fallback chain resolver.
+enum GlowThumbnailURL {
+    private static let lowResVariants: Set<String> = [
+        "default", "mqdefault", "hqdefault", "sddefault", "0", "1", "2", "3"
+    ]
+
+    static func upgradeVideoThumbnail(_ raw: String, videoId: String, isShort: Bool, isMusic: Bool) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            let variant = isShort ? "hq720" : "maxresdefault"
+            return URL(string: "https://i.ytimg.com/vi/\(videoId)/\(variant).jpg")
+        }
+        let normalized = trimmed.hasPrefix("//") ? "https:\(trimmed)" : trimmed
+        guard let url = URL(string: normalized) else {
+            return URL(string: "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg")
+        }
+
+        let host = (url.host ?? "").lowercased()
+        if host.contains("ytimg.com"), let parsed = ytimgParts(from: url) {
+            let stem = (parsed.file as NSString).deletingPathExtension.lowercased()
+            if isShort && (stem.hasPrefix("oar") || stem.hasPrefix("frame")) {
+                return url
+            }
+            if stem == "maxresdefault" || stem == "hq720" {
+                return url
+            }
+            if lowResVariants.contains(stem) {
+                let targetVariant = isShort ? "hq720.jpg" : "maxresdefault.jpg"
+                if let upgraded = URL(string: "https://i.ytimg.com/vi/\(parsed.videoId)/\(targetVariant)") {
+                    return upgraded
+                }
+            }
             return url
         }
-        return URL(string: "https://i.ytimg.com/vi/\(id)/hqdefault.jpg")
+
+        if host.contains("ggpht.com") || host.contains("googleusercontent.com") {
+            let minDim = isMusic ? 544 : 320
+            if let upgraded = upgradeGoogleUserContent(urlString: normalized, minSize: minDim) {
+                return upgraded
+            }
+        }
+
+        return url
+    }
+
+    static func upgradeAvatarURL(_ raw: String, targetSize: Int = 240) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.hasPrefix("//") ? "https:\(trimmed)" : trimmed
+        guard let url = URL(string: normalized) else { return nil }
+        let host = (url.host ?? "").lowercased()
+        if host.contains("ggpht.com") || host.contains("googleusercontent.com"),
+           let upgraded = upgradeGoogleUserContent(urlString: normalized, minSize: targetSize) {
+            return upgraded
+        }
+        return url
+    }
+
+    static func fallbackCandidates(for url: URL) -> [URL] {
+        var candidates: [URL] = [url]
+        var seen: Set<String> = [url.absoluteString]
+        func append(_ candidate: URL?) {
+            guard let candidate, seen.insert(candidate.absoluteString).inserted else { return }
+            candidates.append(candidate)
+        }
+
+        let host = (url.host ?? "").lowercased()
+        if host.contains("ytimg.com"), let parsed = ytimgParts(from: url) {
+            let stem = (parsed.file as NSString).deletingPathExtension.lowercased()
+            let base = "https://i.ytimg.com/vi/\(parsed.videoId)/"
+            switch stem {
+            case "maxresdefault":
+                append(URL(string: base + "hq720.jpg"))
+                append(URL(string: base + "sddefault.jpg"))
+                append(URL(string: base + "hqdefault.jpg"))
+            case "hq720":
+                append(URL(string: base + "sddefault.jpg"))
+                append(URL(string: base + "hqdefault.jpg"))
+            case "sddefault":
+                append(URL(string: base + "hqdefault.jpg"))
+            default:
+                if url.query != nil {
+                    append(URL(string: base + "hq720.jpg"))
+                    append(URL(string: base + "sddefault.jpg"))
+                    append(URL(string: base + "hqdefault.jpg"))
+                }
+            }
+        } else if host.contains("ggpht.com") || host.contains("googleusercontent.com") {
+            let str = url.absoluteString
+            if str.contains("=w544-h544") {
+                append(URL(string: str.replacingOccurrences(of: "=w544-h544", with: "=w226-h226")))
+                append(URL(string: str.replacingOccurrences(of: "=w544-h544", with: "=w120-h120")))
+            } else if str.contains("=s320") || str.contains("=s240") {
+                append(URL(string: str.replacingOccurrences(of: "=s320", with: "=s176").replacingOccurrences(of: "=s240", with: "=s176")))
+                append(URL(string: str.replacingOccurrences(of: "=s320", with: "=s88").replacingOccurrences(of: "=s240", with: "=s88")))
+            }
+        }
+        return candidates
+    }
+
+    static func videoId(from url: URL) -> String? {
+        let host = (url.host ?? "").lowercased()
+        if host.contains("ytimg.com"), let parsed = ytimgParts(from: url) {
+            return parsed.videoId
+        }
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let id = comps.queryItems?.first(where: { $0.name.caseInsensitiveCompare("videoID") == .orderedSame })?.value,
+           !id.isEmpty {
+            return id
+        }
+        return nil
+    }
+
+    private static func ytimgParts(from url: URL) -> (videoId: String, file: String)? {
+        let parts = url.pathComponents
+        for idx in parts.indices {
+            if (parts[idx] == "vi" || parts[idx] == "vi_webp"), idx + 2 < parts.count {
+                let vid = parts[idx + 1]
+                let file = parts[idx + 2]
+                if !vid.isEmpty && !file.isEmpty {
+                    return (vid, file)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func upgradeGoogleUserContent(urlString: String, minSize: Int) -> URL? {
+        let range = NSRange(urlString.startIndex..., in: urlString)
+        if let whRegex = try? NSRegularExpression(pattern: #"=w(\d+)-h(\d+)"#),
+           let match = whRegex.firstMatch(in: urlString, range: range),
+           let wRange = Range(match.range(at: 1), in: urlString),
+           let hRange = Range(match.range(at: 2), in: urlString),
+           let w = Int(urlString[wRange]),
+           let h = Int(urlString[hRange]),
+           (w < minSize || h < minSize),
+           let fullRange = Range(match.range(at: 0), in: urlString) {
+            var copy = urlString
+            copy.replaceSubrange(fullRange, with: "=w\(minSize)-h\(minSize)")
+            return URL(string: copy)
+        }
+        if let sRegex = try? NSRegularExpression(pattern: #"=s(\d+)"#),
+           let match = sRegex.firstMatch(in: urlString, range: range),
+           let sRange = Range(match.range(at: 1), in: urlString),
+           let s = Int(urlString[sRange]),
+           s < minSize,
+           let fullRange = Range(match.range(at: 0), in: urlString) {
+            var copy = urlString
+            copy.replaceSubrange(fullRange, with: "=s\(minSize)")
+            return URL(string: copy)
+        }
+        return nil
     }
 }
 

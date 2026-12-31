@@ -33,6 +33,8 @@ final class ShortsFeedController: ObservableObject {
     @Published var streamDebugInfo: String?
     @Published var playbackErrorMessage: String?
 
+    private(set) var isTabActive: Bool = false
+
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var sizeObservation: NSKeyValueObservation?
@@ -72,10 +74,30 @@ final class ShortsFeedController: ObservableObject {
 
     func activateTab(player mainPlayer: GlowPlayerManager, store: LocalStore, neuro: GlowNeuroEngine) {
         if consumePendingShort(mainPlayer: mainPlayer, store: store, neuro: neuro) {
+            isTabActive = true
             isImmersiveFullscreen = false
             lastTrace = "pending"
             return
         }
+
+        if isTabActive {
+            if shorts.isEmpty {
+                if !isFeedLoading {
+                    startInitialLoad(mainPlayer: mainPlayer, store: store, neuro: neuro)
+                }
+                return
+            }
+            if let active = shorts.first(where: { $0.id == activeShortID }) ?? shorts.first {
+                if activeID == active.id && (isVideoLoading || (self.player.currentItem != nil && playbackErrorMessage == nil)) {
+                    if !isVideoLoading && !isPlaying {
+                        resumeIfReady()
+                    }
+                    return
+                }
+            }
+        }
+
+        isTabActive = true
 
         if shorts.isEmpty {
             if !mainPlayer.cachedHomeShorts.isEmpty {
@@ -551,6 +573,10 @@ final class ShortsFeedController: ObservableObject {
     /// Fully stops playback and invalidates any in-flight stream resolution so closed Shorts
     /// can never start playing audio later in the background.
     func stop() {
+        guard isTabActive || activeID != nil || player.currentItem != nil || isPlaying || isVideoLoading || isVideoReady || isImmersiveFullscreen else {
+            return
+        }
+        isTabActive = false
         loadToken = UUID()
         videoCheckTask?.cancel()
         videoCheckTask = nil
@@ -631,13 +657,22 @@ struct ShortsView: View {
     @EnvironmentObject private var neuro: GlowNeuroEngine
     @Environment(\.scenePhase) private var scenePhase
 
+    private enum GestureAxis {
+        case vertical
+        case predictiveBack
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @GestureState private var dragOffset: CGFloat = 0
-    @GestureState private var isBackTouchActive: Bool = false
+    @GestureState private var isTouchDown: Bool = false
+
+    @State private var verticalDragOffset: CGFloat = 0
+    @State private var activeGestureAxis: GestureAxis? = nil
+    @State private var togglePiP: Bool = false
 
     @State private var transitionProgress: CGFloat = 1.0
     @State private var lastHandledOpeningToken: UUID? = nil
     @State private var isClosingToOrigin: Bool = false
+    @State private var isSlidingOutFromDrag: Bool = false
     @State private var closeTask: Task<Void, Never>? = nil
 
     @State private var isBackGestureActive: Bool = false
@@ -663,12 +698,17 @@ struct ShortsView: View {
             .ignoresSafeArea()
             .overlay {
                 GeometryReader { geo in
-                    let fallback = windowBounds
-                    let pageSize = CGSize(
-                        width: geo.size.width > 100 ? geo.size.width : fallback.width,
-                        height: geo.size.height > 100 ? geo.size.height : fallback.height
-                    )
-                    let realInsets = windowSafeInsets
+                    let pageSize: CGSize = {
+                        if geo.size.width > 100 && geo.size.height > 100 {
+                            return geo.size
+                        }
+                        let fallback = windowBounds
+                        return CGSize(
+                            width: geo.size.width > 100 ? geo.size.width : fallback.width,
+                            height: geo.size.height > 100 ? geo.size.height : fallback.height
+                        )
+                    }()
+                    let realInsets: UIEdgeInsets = (geo.safeAreaInsets.top > 0 || geo.safeAreaInsets.bottom > 0) ? .zero : windowSafeInsets
                     let topInset = max(geo.safeAreaInsets.top, realInsets.top)
                     let bottomInset = max(geo.safeAreaInsets.bottom, realInsets.bottom)
                     let containerGlobal = geo.frame(in: .global)
@@ -678,29 +718,23 @@ struct ShortsView: View {
                         ? (controller.activeShortID == openedShortID ? openingSourceFrame : nil)
                         : openingSourceFrame
                     let validSource: CGRect? = {
-                        guard let f = activeSourceFrame, f.width > 10, f.height > 10 else { return nil }
+                        guard !isSlidingOutFromDrag,
+                              let f = activeSourceFrame, f.width > 10, f.height > 10 else { return nil }
                         return f
                     }()
 
-                    let openScaleX: CGFloat = {
+                    let uniformOpenScale: CGFloat = {
                         if let source = validSource {
-                            let sx = max(0.16, min(1.0, source.width / pageSize.width))
-                            return sx + (1.0 - sx) * openT
+                            let s = max(0.18, min(1.0, max(source.width / pageSize.width, source.height / pageSize.height)))
+                            return s + (1.0 - s) * openT
                         }
-                        return 0.92 + 0.08 * openT
-                    }()
-                    let openScaleY: CGFloat = {
-                        if let source = validSource {
-                            let sy = max(0.16, min(1.0, source.height / pageSize.height))
-                            return sy + (1.0 - sy) * openT
-                        }
-                        return 0.92 + 0.08 * openT
+                        return 1.0
                     }()
                     let openOffsetX: CGFloat = {
                         if let source = validSource {
                             return (source.midX - containerGlobal.midX) * (1.0 - openT)
                         }
-                        return isClosingToOrigin ? (pageSize.width * 0.42 * (1.0 - openT)) : 0
+                        return isClosingToOrigin && !isSlidingOutFromDrag ? (pageSize.width * 0.42 * (1.0 - openT)) : 0
                     }()
                     let openOffsetY: CGFloat = {
                         if let source = validSource {
@@ -708,18 +742,20 @@ struct ShortsView: View {
                         }
                         return 0
                     }()
-                    let openCornerRadius: CGFloat = validSource != nil ? (14.0 * (1.0 - openT)) : (24.0 * (1.0 - openT))
+                    let openCornerRadius: CGFloat = validSource != nil ? (16.0 * (1.0 - openT)) : (isClosingToOrigin ? 24.0 * (1.0 - openT) : 0)
                     let openOpacity: Double = {
+                        if isSlidingOutFromDrag {
+                            return Double(max(0, 1.0 - backDragProgress * 0.92))
+                        }
                         if validSource != nil {
                             return isClosingToOrigin ? Double(0.15 + 0.85 * openT) : Double(0.76 + 0.24 * openT)
                         }
                         return Double(openT)
                     }()
 
-                    let dragScale = 1.0 - backDragProgress * 0.20
-                    let finalScaleX = openScaleX * dragScale
-                    let finalScaleY = openScaleY * dragScale
-                    let finalOffsetX = openOffsetX + backDragTranslation.width * 0.58
+                    let dragScale = 1.0 - backDragProgress * 0.16
+                    let finalScale = uniformOpenScale * dragScale
+                    let finalOffsetX = openOffsetX + (isSlidingOutFromDrag ? backDragTranslation.width : backDragTranslation.width * 0.58)
                     let finalOffsetY = openOffsetY + backDragTranslation.height * 0.25
                     let finalCornerRadius = max(openCornerRadius, backDragProgress * 28.0)
 
@@ -730,7 +766,7 @@ struct ShortsView: View {
                                 .accessibilityHidden(true)
                                 .allowsHitTesting(false)
                             Color.black
-                                .opacity(Double(openT) * (1 - Double(backDragProgress) * 0.85))
+                                .opacity(isSlidingOutFromDrag ? Double(max(0, 1.0 - backDragProgress)) : Double(openT) * (1 - Double(backDragProgress) * 0.85))
                                 .allowsHitTesting(false)
                         }
 
@@ -750,57 +786,123 @@ struct ShortsView: View {
                                 .allowsHitTesting(false)
                         )
                         .shadow(color: Color.black.opacity(isBackGestureActive ? 0.45 : 0.0), radius: 18, x: 0, y: 8)
-                        .scaleEffect(x: finalScaleX, y: finalScaleY)
+                        .scaleEffect(finalScale)
                         .offset(x: finalOffsetX, y: finalOffsetY)
                         .opacity(openOpacity)
                     }
                     .frame(width: pageSize.width, height: pageSize.height)
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 12, coordinateSpace: .local)
-                            .updating($isBackTouchActive) { _, state, _ in
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 10, coordinateSpace: .local)
+                            .updating($isTouchDown) { _, state, _ in
                                 state = true
                             }
                             .onChanged { value in
-                                guard !isOverlayMode, !isClosingToOrigin else { return }
-                                if !isBackGestureActive {
-                                    let startsAtLeftEdge = value.startLocation.x < 48
+                                guard !isClosingToOrigin else { return }
+
+                                if activeGestureAxis == nil {
                                     let dx = value.translation.width
                                     let dy = value.translation.height
-                                    let isRightward = dx > 10 && abs(dx) > abs(dy) * 1.15
-                                    guard startsAtLeftEdge, isRightward, dragOffset == 0 else { return }
-                                    isBackGestureActive = true
-                                    if transitionProgress < 1.0 {
-                                        transitionProgress = 1.0
+                                    let startsAtLeftEdge = value.startLocation.x < 56
+                                    let edgeBack = startsAtLeftEdge && dx > 8 && abs(dx) > abs(dy) * 1.1
+                                    let fullWidthBack = !isOverlayMode && dx > 16 && abs(dx) > abs(dy) * 1.65
+                                    if edgeBack || fullWidthBack {
+                                        activeGestureAxis = .predictiveBack
+                                        isBackGestureActive = true
+                                        if transitionProgress < 1.0 {
+                                            transitionProgress = 1.0
+                                        }
+                                    } else if abs(dy) > abs(dx) * 1.15, !controller.shorts.isEmpty {
+                                        activeGestureAxis = .vertical
+                                    } else {
+                                        return
                                     }
                                 }
 
-                                let dx = max(0, value.translation.width)
-                                let progress = max(0, min(1, dx / max(1, pageSize.width * 0.52)))
-                                backDragTranslation = CGSize(width: dx, height: value.translation.height * 0.45)
-                                backDragProgress = progress
+                                switch activeGestureAxis {
+                                case .predictiveBack:
+                                    let dx = max(0, value.translation.width)
+                                    let progress = max(0, min(1, dx / max(1, pageSize.width * 0.50)))
+                                    backDragTranslation = CGSize(width: dx, height: value.translation.height * 0.38)
+                                    backDragProgress = progress
 
-                                let crossed = dx > pageSize.width * 0.24
-                                if crossed != didCrossBackThreshold {
-                                    didCrossBackThreshold = crossed
-                                    GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                                    let crossed = dx > pageSize.width * 0.22
+                                    if crossed != didCrossBackThreshold {
+                                        didCrossBackThreshold = crossed
+                                        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                                    }
+                                case .vertical:
+                                    let current = controller.shorts.firstIndex(where: { $0.id == controller.activeShortID }) ?? 0
+                                    let dy = value.translation.height
+                                    let atBoundary = (current == 0 && dy > 0) || (current == controller.shorts.count - 1 && dy < 0)
+                                    verticalDragOffset = min(pageSize.height, max(-pageSize.height, dy)) * (atBoundary ? 0.18 : 1.0)
+                                case nil:
+                                    break
                                 }
                             }
                             .onEnded { value in
-                                guard isBackGestureActive else { return }
-                                let dx = value.translation.width
-                                let predictedDx = value.predictedEndTranslation.width
-                                let shouldCommit = dx > pageSize.width * 0.24 || (predictedDx > pageSize.width * 0.42 && dx > 36)
-                                if shouldCommit {
-                                    commitBackToOrigin(pageSize: pageSize)
-                                } else {
-                                    cancelBackGesture()
+                                let axis = activeGestureAxis
+                                activeGestureAxis = nil
+                                switch axis {
+                                case .predictiveBack:
+                                    guard isBackGestureActive else { return }
+                                    let dx = value.translation.width
+                                    let predictedDx = value.predictedEndTranslation.width
+                                    let shouldCommit = dx > pageSize.width * 0.22 || (predictedDx > pageSize.width * 0.38 && dx > 32)
+                                    if shouldCommit {
+                                        if isOverlayMode {
+                                            resetTransitionState()
+                                            onDismissOverlay?()
+                                        } else {
+                                            commitBackToOrigin(pageSize: pageSize, fromDrag: true)
+                                        }
+                                    } else {
+                                        cancelBackGesture()
+                                    }
+                                case .vertical:
+                                    guard !isClosingToOrigin else {
+                                        verticalDragOffset = 0
+                                        return
+                                    }
+                                    let current = controller.shorts.firstIndex(where: { $0.id == controller.activeShortID }) ?? 0
+                                    let predicted = value.predictedEndTranslation.height
+                                    var target = current
+                                    if predicted < -pageSize.height * 0.22 { target += 1 }
+                                    if predicted > pageSize.height * 0.22 { target -= 1 }
+                                    if target != current, controller.shorts.indices.contains(target) {
+                                        let delta = CGFloat(target - current) * pageSize.height
+                                        verticalDragOffset += delta
+                                        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                                        controller.selectShort(
+                                            id: controller.shorts[target].id,
+                                            mainPlayer: player,
+                                            store: store,
+                                            neuro: neuro
+                                        )
+                                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.26, extraBounce: 0)) {
+                                            verticalDragOffset = 0
+                                        }
+                                    } else {
+                                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24, extraBounce: 0)) {
+                                            verticalDragOffset = 0
+                                        }
+                                    }
+                                case nil:
+                                    break
                                 }
                             }
                     )
-                    .onChange(of: isBackTouchActive) { _, active in
-                        // Recover cleanly if iOS cancels the touch sequence without calling onEnded.
-                        if !active && isBackGestureActive && !isClosingToOrigin {
-                            cancelBackGesture()
+                    .onChange(of: isTouchDown) { _, active in
+                        if !active && activeGestureAxis != nil && !isClosingToOrigin {
+                            let axis = activeGestureAxis
+                            activeGestureAxis = nil
+                            if axis == .predictiveBack && isBackGestureActive {
+                                cancelBackGesture()
+                            } else if axis == .vertical && verticalDragOffset != 0 {
+                                withAnimation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0)) {
+                                    verticalDragOffset = 0
+                                }
+                            }
                         }
                     }
                 }
@@ -808,13 +910,17 @@ struct ShortsView: View {
             .ignoresSafeArea()
             .onAppear {
                 if isTabSelected {
-                    controller.activateTab(player: player, store: store, neuro: neuro)
+                    if isOverlayMode || !controller.isTabActive {
+                        controller.activateTab(player: player, store: store, neuro: neuro)
+                    }
                     triggerOpeningAnimation()
                 }
             }
             .onChange(of: isTabSelected, initial: true) { _, selected in
                 if selected {
-                    controller.activateTab(player: player, store: store, neuro: neuro)
+                    if isOverlayMode || !controller.isTabActive {
+                        controller.activateTab(player: player, store: store, neuro: neuro)
+                    }
                     triggerOpeningAnimation()
                 } else {
                     resetTransitionState()
@@ -842,7 +948,7 @@ struct ShortsView: View {
             }
             .onDisappear {
                 resetTransitionState()
-                if !isOverlayMode && !controller.isPiPActive {
+                if !isOverlayMode && !controller.isPiPActive && !isTabSelected {
                     controller.stop()
                 }
             }
@@ -989,6 +1095,7 @@ struct ShortsView: View {
             }
 
             // Self-hiding diagnostic line: disappears completely once video renders!
+            #if DEBUG
             if controller.shorts.isEmpty || (!controller.isVideoReady && !controller.isVideoLoading) {
                 Text("n=\(controller.shorts.count) tab=\(isTabSelected ? 1 : 0) t=\(controller.lastTrace) v=\(controller.isVideoReady ? "ok" : "wait") \(controller.activeStreamKey)")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -999,6 +1106,7 @@ struct ShortsView: View {
                     .padding(.top, max(topInset, 20) + 50)
                     .allowsHitTesting(false)
             }
+            #endif
         }
         .frame(width: pageSize.width, height: pageSize.height)
     }
@@ -1009,12 +1117,15 @@ struct ShortsView: View {
         closeTask?.cancel()
         closeTask = nil
         isClosingToOrigin = false
+        isSlidingOutFromDrag = false
         isBackGestureActive = false
+        activeGestureAxis = nil
+        verticalDragOffset = 0
         backDragTranslation = .zero
         backDragProgress = 0
         didCrossBackThreshold = false
 
-        if reduceMotion {
+        if reduceMotion || openingSourceFrame == nil {
             transitionProgress = 1.0
             return
         }
@@ -1038,9 +1149,10 @@ struct ShortsView: View {
         }
     }
 
-    private func commitBackToOrigin(pageSize: CGSize) {
+    private func commitBackToOrigin(pageSize: CGSize, fromDrag: Bool = false) {
         guard !isClosingToOrigin else { return }
         isClosingToOrigin = true
+        isSlidingOutFromDrag = fromDrag
         isBackGestureActive = false
         didCrossBackThreshold = false
         GlowHaptics.light(enabled: store.settings.hapticsEnabled)
@@ -1050,25 +1162,28 @@ struct ShortsView: View {
         if reduceMotion {
             controller.stop()
             player.returnFromShortsTick += 1
-            isClosingToOrigin = false
-            transitionProgress = 1.0
             return
         }
 
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
-            backDragTranslation = .zero
-            backDragProgress = 0
-            transitionProgress = 0.0
+        if fromDrag {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.92)) {
+                backDragTranslation = CGSize(width: pageSize.width * 1.04, height: backDragTranslation.height)
+                backDragProgress = 1.0
+            }
+        } else {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
+                backDragTranslation = .zero
+                backDragProgress = 0
+                transitionProgress = 0.0
+            }
         }
 
         closeTask?.cancel()
         closeTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 190_000_000)
+            try? await Task.sleep(nanoseconds: 195_000_000)
             guard !Task.isCancelled, isClosingToOrigin else { return }
             controller.stop()
             player.returnFromShortsTick += 1
-            isClosingToOrigin = false
-            transitionProgress = 1.0
         }
     }
 
@@ -1076,106 +1191,32 @@ struct ShortsView: View {
         closeTask?.cancel()
         closeTask = nil
         isClosingToOrigin = false
+        isSlidingOutFromDrag = false
         isBackGestureActive = false
+        activeGestureAxis = nil
+        verticalDragOffset = 0
         backDragTranslation = .zero
         backDragProgress = 0
         didCrossBackThreshold = false
         transitionProgress = 1.0
     }
 
-    /// Renders only [previous, current, next] at explicit offsets so the active Short
-    /// is always on screen with zero lazy-stack or scroll-position desync.
+    /// Renders a single persistent AVPlayerLayer behind [previous, current, next] cards
+    /// so swiping between Shorts never tears down or recreates CoreAnimation/PiP controllers.
     private func pager(pageSize: CGSize, topInset: CGFloat, bottomInset: CGFloat) -> some View {
         let current = controller.shorts.firstIndex(where: { $0.id == controller.activeShortID }) ?? 0
         let lower = max(0, current - 1)
         let upper = min(controller.shorts.count, current + 2)
         let visible = lower < upper ? Array(controller.shorts[lower..<upper]) : []
+        let activeShort = controller.shorts.indices.contains(current) ? controller.shorts[current] : nil
+        let dragY = reduceMotion ? 0 : verticalDragOffset
 
         return ZStack {
-            ForEach(visible) { item in
-                let idx = controller.shorts.firstIndex(where: { $0.id == item.id }) ?? current
-                ShortCardView(
-                    short: item,
-                    isActive: idx == current && isTabSelected,
-                    controller: controller,
-                    openingToken: openingToken,
-                    viewportSize: pageSize,
-                    topInset: topInset,
-                    bottomInset: bottomInset,
-                    isOverlayMode: isOverlayMode,
-                    onDismissShort: { controller.dismissAndAdvance(from: item.id) },
-                    onRestoreFromPiP: {
-                        if isOverlayMode {
-                            // Overlay already on screen.
-                        } else {
-                            player.openShort(item, inQueue: controller.shorts)
-                        }
-                    }
-                )
-                .offset(y: CGFloat(idx - current) * pageSize.height + (reduceMotion ? 0 : dragOffset))
-                .animation(reduceMotion || dragOffset != 0 ? nil : .snappy(duration: 0.25), value: dragOffset)
-            }
-        }
-        .frame(width: pageSize.width, height: pageSize.height)
-        .clipped()
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 16)
-                .updating($dragOffset) { value, state, _ in
-                    guard !isBackGestureActive, !isClosingToOrigin else { return }
-                    let dy = value.translation.height
-                    guard value.startLocation.x >= 48 || abs(dy) > abs(value.translation.width) * 1.25 else { return }
-                    guard abs(dy) > abs(value.translation.width) else { return }
-                    let atBoundary = (current == 0 && dy > 0) || (current == controller.shorts.count - 1 && dy < 0)
-                    state = min(pageSize.height, max(-pageSize.height, dy)) * (atBoundary ? 0.18 : 1)
-                }
-                .onEnded { value in
-                    guard !isBackGestureActive, !isClosingToOrigin else { return }
-                    let distance = value.predictedEndTranslation.height
-                    guard abs(distance) > abs(value.predictedEndTranslation.width) else { return }
-                    var target = current
-                    if distance < -pageSize.height * 0.25 { target += 1 }
-                    if distance > pageSize.height * 0.25 { target -= 1 }
-                    guard target != current, controller.shorts.indices.contains(target) else { return }
-                    let targetID = controller.shorts[target].id
-                    GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
-                        controller.selectShort(id: targetID, mainPlayer: player, store: store, neuro: neuro)
-                    }
-                }
-        )
-    }
-}
-
-private struct ShortCardView: View {
-    let short: VideoItem
-    let isActive: Bool
-    @ObservedObject var controller: ShortsFeedController
-    let openingToken: UUID
-    let viewportSize: CGSize
-    let topInset: CGFloat
-    let bottomInset: CGFloat
-    let isOverlayMode: Bool
-    let onDismissShort: () -> Void
-    let onRestoreFromPiP: () -> Void
-
-    @EnvironmentObject private var store: LocalStore
-    @EnvironmentObject private var player: GlowPlayerManager
-    @EnvironmentObject private var neuro: GlowNeuroEngine
-    @EnvironmentObject private var downloads: DownloadManager
-
-    @State private var showLikeBurst = false
-    @State private var showChannelSheet = false
-    @State private var togglePiP = false
-
-    var body: some View {
-        ZStack(alignment: .bottom) {
-            // Video layer ALWAYS at full opacity=1 (identical to VideoSurfaceView in the working full player)
-            // so CoreAnimation never suppresses hardware video frame rendering.
-            if isActive {
+            if isTabSelected {
                 ShortsAVPlayerLayerView(
                     player: controller.player,
-                    autoPiPEnabled: store.settings.autoPiPEnabled && controller.isPlaying,
+                    isVideoReady: controller.isVideoReady,
+                    autoPiPEnabled: isTabSelected && store.settings.autoPiPEnabled && controller.isPlaying,
                     togglePiPTrigger: $togglePiP,
                     onReadyForDisplay: {
                         guard controller.player.currentItem != nil else { return }
@@ -1184,12 +1225,91 @@ private struct ShortCardView: View {
                     onPiPStateChange: { active in
                         controller.isPiPActive = active
                     },
-                    onRestoreFromPiP: onRestoreFromPiP
+                    onRestoreFromPiP: {
+                        if !isOverlayMode, let activeShort {
+                            player.openShort(activeShort, inQueue: controller.shorts)
+                        }
+                    }
                 )
-                .frame(width: viewportSize.width, height: viewportSize.height)
-                .background(Color.black)
+                .frame(width: pageSize.width, height: pageSize.height)
+                .offset(y: dragY)
                 .allowsHitTesting(false)
-            } else {
+            }
+
+            ForEach(visible) { item in
+                let idx = controller.shorts.firstIndex(where: { $0.id == item.id }) ?? current
+                let isCardActive = (idx == current && isTabSelected)
+                ShortCardView(
+                    short: item,
+                    isActive: isCardActive,
+                    isVideoReady: isCardActive && controller.isVideoReady,
+                    isVideoLoading: isCardActive && controller.isVideoLoading,
+                    isPlaying: isCardActive && controller.isPlaying,
+                    isMuted: controller.isMuted,
+                    isImmersiveFullscreen: isCardActive && controller.isImmersiveFullscreen,
+                    activeQualityCap: controller.activeQualityCap,
+                    playbackErrorMessage: isCardActive ? controller.playbackErrorMessage : nil,
+                    streamDebugInfo: isCardActive ? controller.streamDebugInfo : nil,
+                    openingToken: openingToken,
+                    viewportSize: pageSize,
+                    topInset: topInset,
+                    bottomInset: bottomInset,
+                    isOverlayMode: isOverlayMode,
+                    onTogglePlayPause: { controller.togglePlayPause() },
+                    onToggleMute: { controller.toggleMute() },
+                    onToggleFullscreen: { controller.isImmersiveFullscreen.toggle() },
+                    onSetQualityCap: { cap in controller.setQualityCap(cap) },
+                    onTogglePiP: { togglePiP = true },
+                    onRetry: { controller.activateShort(item) },
+                    onPause: { controller.pause() },
+                    onDismissShort: { controller.dismissAndAdvance(from: item.id) }
+                )
+                .offset(y: CGFloat(idx - current) * pageSize.height + dragY)
+            }
+        }
+        .frame(width: pageSize.width, height: pageSize.height)
+        .clipped()
+    }
+}
+
+private struct ShortCardView: View {
+    let short: VideoItem
+    let isActive: Bool
+    let isVideoReady: Bool
+    let isVideoLoading: Bool
+    let isPlaying: Bool
+    let isMuted: Bool
+    let isImmersiveFullscreen: Bool
+    let activeQualityCap: VideoQualityCap
+    let playbackErrorMessage: String?
+    let streamDebugInfo: String?
+    let openingToken: UUID
+    let viewportSize: CGSize
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+    let isOverlayMode: Bool
+    let onTogglePlayPause: () -> Void
+    let onToggleMute: () -> Void
+    let onToggleFullscreen: () -> Void
+    let onSetQualityCap: (VideoQualityCap) -> Void
+    let onTogglePiP: () -> Void
+    let onRetry: () -> Void
+    let onPause: () -> Void
+    let onDismissShort: () -> Void
+
+    @EnvironmentObject private var store: LocalStore
+    @EnvironmentObject private var player: GlowPlayerManager
+    @EnvironmentObject private var neuro: GlowNeuroEngine
+    @EnvironmentObject private var downloads: DownloadManager
+
+    @State private var showLikeBurst = false
+    @State private var showChannelSheet = false
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            // Inactive cards cover with solid black; active card is transparent so the single
+            // persistent ShortsAVPlayerLayerView behind the pager shows through cleanly.
+            if !isActive {
                 Color.black
                     .frame(width: viewportSize.width, height: viewportSize.height)
             }
@@ -1199,17 +1319,17 @@ private struct ShortCardView: View {
                 .frame(width: viewportSize.width, height: viewportSize.height)
                 .background(Color.black)
                 .clipped()
-                .opacity(isActive && controller.isVideoReady ? 0 : 1)
-                .animation(.easeOut(duration: 0.16), value: controller.isVideoReady)
+                .opacity(isVideoReady ? 0 : 1)
+                .animation(.easeOut(duration: 0.16), value: isVideoReady)
                 .allowsHitTesting(false)
 
-            if isActive, let diag = controller.streamDebugInfo, !controller.isVideoReady {
+            if isActive, let diag = streamDebugInfo, !isVideoReady {
                 VStack(spacing: 8) {
                     Text(diag)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                     Button("Open in Full Player") {
-                        controller.pause()
+                        onPause()
                         player.playVideo(short, forceVideoPlayer: true)
                     }
                     .glowGlassProminentButtonStyle()
@@ -1219,7 +1339,7 @@ private struct ShortCardView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            if !controller.isImmersiveFullscreen {
+            if !isImmersiveFullscreen {
             // Readability scrim for white overlay labels
             LinearGradient(
                 colors: [Color.black.opacity(0.28), .clear, .clear, Color.black.opacity(0.72)],
@@ -1247,12 +1367,12 @@ private struct ShortCardView: View {
                 }
                 .onTapGesture(count: 1) {
                     if isActive {
-                        if controller.isImmersiveFullscreen {
+                        if isImmersiveFullscreen {
                             withAnimation(.easeOut(duration: 0.18)) {
-                                controller.isImmersiveFullscreen = false
+                                onToggleFullscreen()
                             }
                         } else {
-                            controller.togglePlayPause()
+                            onTogglePlayPause()
                         }
                     }
                 }
@@ -1266,13 +1386,13 @@ private struct ShortCardView: View {
                     .allowsHitTesting(false)
             }
 
-            if isActive && controller.isVideoLoading {
+            if isActive && isVideoLoading {
                 ProgressView()
                     .tint(.white)
                     .scaleEffect(1.3)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(false)
-            } else if isActive && !controller.isPlaying && controller.playbackErrorMessage == nil {
+            } else if isActive && !isPlaying && playbackErrorMessage == nil {
                 Image(systemName: "play.fill")
                     .font(.system(size: 38))
                     .foregroundStyle(.white)
@@ -1282,19 +1402,19 @@ private struct ShortCardView: View {
                     .allowsHitTesting(false)
             }
 
-            if isActive, let err = controller.playbackErrorMessage {
+            if isActive, let err = playbackErrorMessage {
                 VStack(spacing: 10) {
                     Text(err)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                     HStack(spacing: 10) {
                         Button("Retry") {
-                            controller.activateShort(short)
+                            onRetry()
                         }
                         .glowGlassButtonStyle()
 
                         Button("Full Player") {
-                            controller.pause()
+                            onPause()
                             player.playVideo(short, forceVideoPlayer: true)
                         }
                         .glowGlassProminentButtonStyle()
@@ -1309,7 +1429,7 @@ private struct ShortCardView: View {
             let interSpacing: CGFloat = 10
             let textColumnWidth = max(120, viewportSize.width - (horizontalPad * 2) - rightRailWidth - interSpacing)
 
-            if !controller.isImmersiveFullscreen {
+            if !isImmersiveFullscreen {
             HStack(alignment: .bottom, spacing: interSpacing) {
                 VStack(alignment: .leading, spacing: 6) {
                     if !short.channelName.isEmpty {
@@ -1406,13 +1526,13 @@ private struct ShortCardView: View {
                     }
 
                     shortActionButton(
-                        icon: controller.isImmersiveFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                        icon: isImmersiveFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                         label: "Full",
                         accessibility: "Toggle full screen Short"
                     ) {
                         GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
                         withAnimation(.easeOut(duration: 0.18)) {
-                            controller.isImmersiveFullscreen.toggle()
+                            onToggleFullscreen()
                         }
                     }
 
@@ -1435,12 +1555,12 @@ private struct ShortCardView: View {
 
                         Button {
                             withAnimation(.easeOut(duration: 0.18)) {
-                                controller.isImmersiveFullscreen.toggle()
+                                onToggleFullscreen()
                             }
                         } label: {
                             Label(
-                                controller.isImmersiveFullscreen ? "Exit Full Screen" : "Full Screen",
-                                systemImage: controller.isImmersiveFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+                                isImmersiveFullscreen ? "Exit Full Screen" : "Full Screen",
+                                systemImage: isImmersiveFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
                             )
                         }
 
@@ -1448,23 +1568,23 @@ private struct ShortCardView: View {
                             ForEach(VideoQualityCap.allCases.filter { $0 != .audioOnly }) { cap in
                                 Button {
                                     GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                                    controller.setQualityCap(cap)
+                                    onSetQualityCap(cap)
                                 } label: {
                                     HStack {
                                         Text(cap.displayName)
-                                        if controller.activeQualityCap == cap {
+                                        if activeQualityCap == cap {
                                             Image(systemName: "checkmark")
                                         }
                                     }
                                 }
                             }
                         } label: {
-                            Label("Quality (\(controller.activeQualityCap.shortLabel))", systemImage: "slider.horizontal.3")
+                            Label("Quality (\(activeQualityCap.shortLabel))", systemImage: "slider.horizontal.3")
                         }
 
                         if AVPictureInPictureController.isPictureInPictureSupported() {
                             Button {
-                                togglePiP = true
+                                onTogglePiP()
                             } label: {
                                 Label("Picture in Picture", systemImage: "pip.enter")
                             }
@@ -1518,9 +1638,9 @@ private struct ShortCardView: View {
 
                         Button {
                             GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                            controller.toggleMute()
+                            onToggleMute()
                         } label: {
-                            Label(controller.isMuted ? "Unmute" : "Mute", systemImage: controller.isMuted ? "speaker.wave.2" : "speaker.slash")
+                            Label(isMuted ? "Unmute" : "Mute", systemImage: isMuted ? "speaker.wave.2" : "speaker.slash")
                         }
 
                         Divider()
@@ -1583,8 +1703,8 @@ private struct ShortCardView: View {
                 showChannelSheet = false
             }
         }
-        .onChange(of: controller.activeShortID) { _, _ in
-            if showChannelSheet {
+        .onChange(of: isActive) { _, active in
+            if !active && showChannelSheet {
                 showChannelSheet = false
             }
         }
@@ -1623,6 +1743,7 @@ private struct ShortCardView: View {
 /// Always mounted at opacity=1 behind the fading thumbnail overlay.
 private struct ShortsAVPlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
+    let isVideoReady: Bool
     let autoPiPEnabled: Bool
     @Binding var togglePiPTrigger: Bool
     let onReadyForDisplay: () -> Void
@@ -1655,7 +1776,7 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
                 togglePiPTrigger = false
             }
         }
-        if uiView.playerLayer.isReadyForDisplay {
+        if !isVideoReady && uiView.playerLayer.isReadyForDisplay {
             DispatchQueue.main.async {
                 uiView.onReadyForDisplay()
             }
@@ -1731,10 +1852,6 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
                     }
                 }
             }
-        }
-
-        deinit {
-            invalidate()
         }
 
         required init?(coder: NSCoder) {

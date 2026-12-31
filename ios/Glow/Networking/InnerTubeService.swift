@@ -298,8 +298,10 @@ actor InnerTubeService {
                 let artist = InnerTubeParsers.collectObjects(in: byline ?? [:], matching: ["browseEndpoint"])
                     .compactMap { $0.1["browseId"] as? String }.first { $0.hasPrefix("UC") }
                 let length = InnerTubeParsers.text(from: row["lengthText"])
+                let thumb = InnerTubeParsers.bestThumbnail(from: row["thumbnail"], fallbackVideoId: id)
                 songs.append(VideoItem(id: id, title: title, channelName: InnerTubeParsers.text(from: byline),
-                                       channelId: artist ?? "", durationSeconds: GlowFormat.parseDuration(length),
+                                       channelId: artist ?? "", thumbnailURL: thumb,
+                                       durationSeconds: GlowFormat.parseDuration(length),
                                        durationText: length, isMusic: true))
             }
         }

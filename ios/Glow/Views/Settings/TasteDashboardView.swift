@@ -249,6 +249,7 @@ struct TasteDashboardView: View {
         }
         .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         .navigationTitle("Your Taste")
+        .keyboardControls()
         .confirmationDialog("Reset all GlowNeuro learning data?", isPresented: $showResetConfirm, titleVisibility: .visible) {
             Button("Reset", role: .destructive) {
                 neuro.reset()

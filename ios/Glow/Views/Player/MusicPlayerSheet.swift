@@ -6,8 +6,6 @@ struct MusicPlayerSheet: View {
     @EnvironmentObject private var neuro: GlowNeuroEngine
 
     @State private var selectedPanel: MusicPanel = .player
-    @State private var isScrubbing: Bool = false
-    @State private var scrubValue: Double = 0
 
     enum MusicPanel: String, CaseIterable {
         case player = "Now Playing"
@@ -46,10 +44,23 @@ struct MusicPlayerSheet: View {
                                 Text("\(seconds) seconds").tag(seconds)
                             }
                         }
+                        Picker(
+                            "Audio quality",
+                            selection: Binding(
+                                get: { player.musicAudioQuality },
+                                set: { player.setMusicAudioQuality($0) }
+                            )
+                        ) {
+                            ForEach(MusicAudioQuality.allCases) { quality in
+                                Text(quality.displayName).tag(quality)
+                            }
+                        }
                     } label: {
-                        Label(player.crossfadeSeconds == 0 ? "Crossfade" : "Crossfade \(player.crossfadeSeconds)s",
-                              systemImage: "waveform.path")
-                            .labelStyle(.titleAndIcon)
+                        Label(
+                            player.crossfadeSeconds == 0 ? "Audio" : "Crossfade \(player.crossfadeSeconds)s",
+                            systemImage: "waveform.path"
+                        )
+                        .labelStyle(.titleAndIcon)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -63,7 +74,7 @@ struct MusicPlayerSheet: View {
     private var nowPlayingPanel: some View {
         VStack(spacing: 20) {
             Spacer(minLength: 4)
-            AsyncThumbView(url: player.currentVideo?.highResThumbnailURL, cornerRadius: 24)
+            AsyncThumbView(url: player.currentVideo?.highResThumbnailURL, cornerRadius: 24, maxPixelSize: 720)
                 .frame(width: 290, height: 290)
                 .clipped()
                 .shadow(color: .black.opacity(0.25), radius: 22, y: 12)
@@ -88,39 +99,20 @@ struct MusicPlayerSheet: View {
                     }
                 } else {
                     Text(player.currentVideo?.channelName ?? "")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
+                Text(player.currentAudioQualityBadge)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(Color(.secondarySystemBackground), in: Capsule())
             }
             .padding(.horizontal, 24)
 
-            VStack(spacing: 4) {
-                Slider(
-                    value: Binding(
-                        get: { min(max(1, player.duration), max(0, isScrubbing ? scrubValue : player.currentTime)) },
-                        set: { scrubValue = $0 }
-                    ),
-                    in: 0...max(1, player.duration),
-                    onEditingChanged: { editing in
-                        isScrubbing = editing
-                        if !editing { player.seek(to: scrubValue) }
-                    }
-                )
-                .disabled(player.duration <= 0)
-                .onChange(of: player.currentVideo?.id) { _, _ in
-                    isScrubbing = false
-                    scrubValue = 0
-                }
-                HStack {
-                    Text(GlowFormat.duration(isScrubbing ? scrubValue : player.currentTime))
-                    Spacer()
-                    Text(player.duration > 0 ? GlowFormat.duration(player.duration.rounded()) : "--:--")
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 24)
+            MusicProgressScrubber()
 
             HStack(spacing: 34) {
                 Button { player.toggleShuffle() } label: {
@@ -131,9 +123,15 @@ struct MusicPlayerSheet: View {
                     Image(systemName: "backward.fill").font(.title2)
                 }
                 Button { player.togglePlayPause() } label: {
-                    Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 64))
+                    if player.isLoading {
+                        ProgressView()
+                            .frame(width: 64, height: 64)
+                    } else {
+                        Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 64))
+                    }
                 }
+                .disabled(player.isLoading)
                 Button { player.playNext() } label: {
                     Image(systemName: "forward.fill").font(.title2)
                 }
@@ -184,5 +182,58 @@ struct MusicPlayerSheet: View {
 
             Spacer(minLength: 16)
         }
+    }
+}
+
+private struct MusicProgressScrubber: View {
+    @EnvironmentObject private var player: GlowPlayerManager
+
+    @State private var isScrubbing = false
+    @State private var scrubValue: Double = 0
+    @State private var showRemainingTime = false
+
+    var body: some View {
+        let total = player.duration
+        let displayed = min(max(1, total), max(0, isScrubbing ? scrubValue : player.currentTime))
+        VStack(spacing: 4) {
+            Slider(
+                value: Binding(
+                    get: { displayed },
+                    set: { scrubValue = $0 }
+                ),
+                in: 0...max(1, total),
+                onEditingChanged: { editing in
+                    isScrubbing = editing
+                    if !editing { player.seek(to: scrubValue) }
+                }
+            )
+            .disabled(total <= 0)
+            .onChange(of: player.currentVideo?.id) { _, _ in
+                isScrubbing = false
+                scrubValue = 0
+            }
+            HStack {
+                Text(GlowFormat.duration(isScrubbing ? scrubValue : player.currentTime))
+                Spacer()
+                Button {
+                    showRemainingTime.toggle()
+                } label: {
+                    if total > 0 {
+                        if showRemainingTime {
+                            let remaining = max(0, total - (isScrubbing ? scrubValue : player.currentTime))
+                            Text("-\(GlowFormat.duration(remaining.rounded()))")
+                        } else {
+                            Text(GlowFormat.duration(total.rounded()))
+                        }
+                    } else {
+                        Text("--:--")
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 24)
     }
 }

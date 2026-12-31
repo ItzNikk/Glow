@@ -8,10 +8,9 @@ struct MusicView: View {
     @State private var selectedMood: String = "All"
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
-    @State private var showNewPlaylistAlert = false
+    @State private var showPlaylistNameSheet = false
     @State private var showMixBuilder = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var newPlaylistName = ""
     @State private var navigateToMusicSearchQuery: String? = nil
 
     private let moods: [String] = ["All", "Chill", "Workout", "Focus", "Party", "Sad", "Acoustic"]
@@ -70,19 +69,33 @@ struct MusicView: View {
 
     private var topArtistSeeds: [String] {
         guard !store.isIncognito else { return [] }
-        var counts: [String: Int] = [:]
+        var displayNames: [String: String] = [:]
+        var scores: [String: Double] = [:]
         for track in likedSongs {
-            let name = track.channelName.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !name.isEmpty { counts[name, default: 0] += 3 }
+            let raw = track.channelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = MusicTaste.normalizedArtist(raw)
+            guard !key.isEmpty else { continue }
+            displayNames[key] = displayNames[key] ?? raw
+            scores[key, default: 0] += 3.5
         }
-        for track in recentMusic {
-            let name = track.channelName.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !name.isEmpty { counts[name, default: 0] += 1 }
+        for entry in store.history.lazy.filter({ $0.video.isMusic }).prefix(60) {
+            let raw = entry.video.channelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = MusicTaste.normalizedArtist(raw)
+            guard !key.isEmpty else { continue }
+            displayNames[key] = displayNames[key] ?? raw
+            if entry.completionRatio >= 0.6 {
+                scores[key, default: 0] += 2.0
+            } else if entry.completionRatio < 0.12 && entry.video.durationSeconds > 20 {
+                scores[key, default: 0] -= 1.0
+            } else {
+                scores[key, default: 0] += 0.6
+            }
         }
-        return counts
+        return scores
+            .filter { $0.value > 0 }
             .sorted { $0.value > $1.value }
             .prefix(2)
-            .map(\.key)
+            .compactMap { displayNames[$0.key] }
     }
 
     private var personalSeeds: [String] {
@@ -123,15 +136,15 @@ struct MusicView: View {
         for shelf in shelves {
             for item in shelf.items where !watchedIDs.contains(item.id) && seen.insert(item.id).inserted {
                 fresh.append(item)
-                if fresh.count >= 20 { return fresh }
+                if fresh.count >= 40 { break }
             }
+            if fresh.count >= 40 { break }
         }
-        return fresh
+        return MusicTaste(store: store).rank(fresh, limit: 24)
     }
 
-    private var autoMixes: [(id: String, title: String, subtitle: String, icon: String, color: Color, items: [VideoItem])] {
+    private func autoMixes(smart: [VideoItem]) -> [(id: String, title: String, subtitle: String, icon: String, color: Color, items: [VideoItem])] {
         var list: [(String, String, String, String, Color, [VideoItem])] = []
-        let smart = smartMixTracks
         if !smart.isEmpty {
             list.append(("smart", "Smart Mix", "Your taste + discovery", "sparkles", .red, smart))
         }
@@ -144,8 +157,9 @@ struct MusicView: View {
         if !offlineSongs.isEmpty {
             list.append(("offline", "Offline Mix", "\(offlineSongs.count) downloaded", "arrow.down.circle.fill", .green, offlineSongs))
         }
-        if !discoveryRadioTracks.isEmpty {
-            list.append(("radio", "Discovery Radio", "Fresh tracks for you", "radio.fill", .blue, discoveryRadioTracks))
+        let discovery = discoveryRadioTracks
+        if !discovery.isEmpty {
+            list.append(("radio", "Discovery Radio", "Fresh tracks for you", "radio.fill", .blue, discovery))
         }
         return list
     }
@@ -163,9 +177,13 @@ struct MusicView: View {
     // MARK: - Body
 
     var body: some View {
+        let currentSmartMix = smartMixTracks
+        let currentArtists = artistTracks
+        let currentMixes = selectedMood == "All" ? autoMixes(smart: currentSmartMix) : []
+        let currentSections = sections
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
-                smartPlayBanner
+                smartPlayBanner(hasTracks: !currentSmartMix.isEmpty)
 
                 Button {
                     showMixBuilder = true
@@ -177,20 +195,23 @@ struct MusicView: View {
 
                 moodChipBar
 
-                let artists = artistTracks
-                if !artists.isEmpty {
+                if !currentArtists.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Artists").font(.title3.bold()).padding(.horizontal)
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(alignment: .top, spacing: 14) {
-                                ForEach(artists) { track in
+                                ForEach(currentArtists) { track in
                                     Button {
                                         selectedArtist = track
                                     } label: {
                                         VStack(spacing: 8) {
-                                            AsyncThumbView(url: URL(string: track.channelAvatarURL) ?? track.highResThumbnailURL, cornerRadius: 36)
-                                                .frame(width: 72, height: 72)
-                                                .clipShape(Circle())
+                                            AsyncThumbView(
+                                                url: URL(string: track.channelAvatarURL) ?? track.highResThumbnailURL,
+                                                cornerRadius: 36,
+                                                maxPixelSize: 180
+                                            )
+                                            .frame(width: 72, height: 72)
+                                            .clipShape(Circle())
                                             Text(track.channelName).font(.caption.weight(.medium))
                                                 .lineLimit(2).frame(width: 92)
                                         }
@@ -207,8 +228,8 @@ struct MusicView: View {
                     musicSearchHistoryChips
                 }
 
-                if selectedMood == "All" && !autoMixes.isEmpty {
-                    autoMixesSection
+                if !currentMixes.isEmpty {
+                    autoMixesSection(currentMixes)
                 }
 
                 if selectedMood == "All" && !store.isIncognito {
@@ -229,7 +250,7 @@ struct MusicView: View {
                     .padding(.vertical, 24)
                 }
 
-                ForEach(Array(sections.enumerated()), id: \.offset) { _, shelf in
+                ForEach(Array(currentSections.enumerated()), id: \.offset) { _, shelf in
                     musicShelfView(title: shelf.title, items: shelf.items)
                 }
             }
@@ -273,18 +294,8 @@ struct MusicView: View {
         )) {
             SearchView(initialFilter: .music, initialQuery: navigateToMusicSearchQuery ?? "")
         }
-        .alert("New Music Playlist", isPresented: $showNewPlaylistAlert) {
-            TextField("Playlist name", text: $newPlaylistName)
-            Button("Create") {
-                let name = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !name.isEmpty {
-                    store.createPlaylist(name: name)
-                }
-                newPlaylistName = ""
-            }
-            Button("Cancel", role: .cancel) {
-                newPlaylistName = ""
-            }
+        .sheet(isPresented: $showPlaylistNameSheet) {
+            PlaylistNameSheet(title: "New Music Playlist")
         }
         .enableInteractivePopGesture()
         .refreshable {
@@ -297,7 +308,7 @@ struct MusicView: View {
 
     // MARK: - Sections
 
-    private var smartPlayBanner: some View {
+    private func smartPlayBanner(hasTracks: Bool) -> some View {
         HStack(spacing: 12) {
             Button {
                 startSmartPlay()
@@ -314,7 +325,7 @@ struct MusicView: View {
                 .background(Color.red, in: Capsule())
             }
             .buttonStyle(.plain)
-            .disabled(smartMixTracks.isEmpty && isLoading)
+            .disabled(!hasTracks && isLoading)
 
             Button {
                 startShufflePlay()
@@ -331,7 +342,7 @@ struct MusicView: View {
                 .background(Color(.secondarySystemBackground), in: Capsule())
             }
             .buttonStyle(.plain)
-            .disabled(smartMixTracks.isEmpty)
+            .disabled(!hasTracks)
         }
         .padding(.horizontal)
     }
@@ -408,7 +419,7 @@ struct MusicView: View {
         }
     }
 
-    private var autoMixesSection: some View {
+    private func autoMixesSection(_ mixes: [(id: String, title: String, subtitle: String, icon: String, color: Color, items: [VideoItem])]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Made for You")
                 .font(.title3.bold())
@@ -416,7 +427,7 @@ struct MusicView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 12) {
-                    ForEach(autoMixes, id: \.id) { mix in
+                    ForEach(mixes, id: \.id) { mix in
                         Button {
                             if mix.id == "smart" { startSmartPlay(); return }
                             GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
@@ -470,8 +481,7 @@ struct MusicView: View {
                     .font(.title3.bold())
                 Spacer()
                 Button {
-                    newPlaylistName = ""
-                    showNewPlaylistAlert = true
+                    showPlaylistNameSheet = true
                 } label: {
                     Label("New", systemImage: "plus")
                         .font(.caption.weight(.semibold))
@@ -492,7 +502,7 @@ struct MusicView: View {
                             NavigationLink(value: AppRoute.playlist(pl.id, pl.name)) {
                                 VStack(alignment: .leading, spacing: 6) {
                                     if let cover = pl.items.first?.highResThumbnailURL {
-                                        AsyncThumbView(url: cover, cornerRadius: 12)
+                                        AsyncThumbView(url: cover, cornerRadius: 12, maxPixelSize: 320)
                                             .frame(width: 132, height: 132)
                                             .clipped()
                                     } else {
@@ -552,7 +562,7 @@ struct MusicView: View {
                                 player.playMusic(track, inQueue: items)
                             } label: {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    AsyncThumbView(url: track.highResThumbnailURL, cornerRadius: 12)
+                                    AsyncThumbView(url: track.highResThumbnailURL, cornerRadius: 12, maxPixelSize: 320)
                                         .frame(width: 148, height: 148)
                                         .clipped()
                                     Text(track.title)
@@ -579,6 +589,14 @@ struct MusicView: View {
                         .contextMenu {
                             Button("Play next", systemImage: "text.insert") { player.enqueue(queueTracks([track]), playNext: true) }
                             Button("Add to queue", systemImage: "text.append") { player.enqueue(queueTracks([track])) }
+                            Button(
+                                store.isFavorite(track.id) ? "Unlike" : "Like",
+                                systemImage: store.isFavorite(track.id) ? "heart.slash" : "heart"
+                            ) {
+                                var song = track
+                                song.isMusic = true
+                                store.toggleFavorite(song)
+                            }
                             if !track.channelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 Button("View artist", systemImage: "music.mic") {
                                     selectedArtist = track

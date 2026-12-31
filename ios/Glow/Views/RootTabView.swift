@@ -20,6 +20,8 @@ struct RootTabView: View {
     @State private var selectedTab: GlowTab = .home
     @State private var previousTab: GlowTab = .home
     @State private var homePath: [AppRoute] = []
+    @State private var musicPath: [AppRoute] = []
+    @State private var youPath: [AppRoute] = []
     @State private var didApplyDefaultTab: Bool = false
     @State private var lastHomeTapAt: Date = .distantPast
     @State private var isUnlocked: Bool = true
@@ -98,7 +100,7 @@ struct RootTabView: View {
                 VideoSurfaceView.PlayerContainerUIView.stopForMusic(player.player)
             }
         }
-        .onChange(of: player.shouldOpenShortsTab, initial: true) { _, shouldOpen in
+        .onChange(of: player.shouldOpenShortsTab) { _, shouldOpen in
             if shouldOpen {
                 handlePendingShortOpen()
             }
@@ -108,7 +110,7 @@ struct RootTabView: View {
                 handlePendingShortOpen()
             }
         }
-        .onChange(of: player.pendingDeepLinkRoute) { _, route in
+        .onChange(of: player.pendingDeepLinkRoute, initial: true) { _, route in
             guard let route else { return }
             player.pendingDeepLinkRoute = nil
             selectedTab = .home
@@ -145,10 +147,17 @@ struct RootTabView: View {
             shortsOpeningSourceFrame = nil
             shortsOpenedShortID = nil
             let target = previousTab == .shorts ? .home : previousTab
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                selectedTab = target
-            }
+            selectedTab = target
         }
+    }
+
+    private func captureOriginPreview() -> UIView? {
+        guard !reduceMotion else { return nil }
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first
+        return window?.snapshotView(afterScreenUpdates: false)
     }
 
     private func handlePendingShortOpen() {
@@ -160,11 +169,7 @@ struct RootTabView: View {
 
         if selectedTab != .shorts {
             previousTab = selectedTab
-        }
-        if selectedTab != .shorts, !reduceMotion {
-            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-                .first { $0.activationState == .foregroundActive }
-            shortsOriginPreview = scene?.keyWindow?.snapshotView(afterScreenUpdates: false)
+            shortsOriginPreview = captureOriginPreview()
         }
         shortsOpeningSourceFrame = sourceFrame
         shortsOpenedShortID = targetShortID
@@ -213,10 +218,27 @@ struct RootTabView: View {
                     }
                     return
                 }
+                if newTab == .music && selectedTab == .music {
+                    if !musicPath.isEmpty {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                            musicPath.removeAll()
+                        }
+                    }
+                    return
+                }
+                if newTab == .you && selectedTab == .you {
+                    if !youPath.isEmpty {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                            youPath.removeAll()
+                        }
+                    }
+                    return
+                }
                 if newTab != selectedTab {
                     GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
                     if newTab == .shorts {
                         previousTab = selectedTab
+                        shortsOriginPreview = captureOriginPreview()
                         shortsOpeningSourceFrame = nil
                         shortsOpenedShortID = nil
                         shortsOpeningToken = UUID()
@@ -308,6 +330,7 @@ struct RootTabView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .glowGlassCapsule()
+            .intelligenceGlow(active: player.isPlaying)
             .padding(.horizontal, 14)
             .padding(.bottom, 6)
             .contextMenu { Button("Stop playback", action: player.stop) }
@@ -338,7 +361,7 @@ struct RootTabView: View {
                 .toolbar(shortsController.isImmersiveFullscreen ? .hidden : .visible, for: .tabBar)
             }
             Tab("Music", systemImage: "music.note", value: GlowTab.music) {
-                NavigationStack {
+                NavigationStack(path: $musicPath) {
                     MusicView()
                         .id(store.profileRevision)
                         .navigationDestination(for: AppRoute.self) { route in
@@ -348,7 +371,7 @@ struct RootTabView: View {
                 .safeAreaInset(edge: .bottom) { musicPill }
             }
             Tab(store.isIncognito ? "Incognito" : "You", systemImage: store.isIncognito ? "eyeglasses" : "person.crop.circle.fill", value: GlowTab.you) {
-                NavigationStack {
+                NavigationStack(path: $youPath) {
                     LibraryView()
                         .navigationDestination(for: AppRoute.self) { route in
                             RouteDestinationView(route: route)

@@ -1054,6 +1054,7 @@ struct VideoPlayerView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isGeneratingChapters)
+                    .intelligenceGlow(active: isGeneratingChapters)
                 }
             }
 
@@ -1738,6 +1739,8 @@ private struct VideoSummarySheet: View {
                         .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .submitLabel(.send)
                         .onSubmit { submitQuestion() }
+                        .intelligenceGlow(active: isLoading || isAsking || isCreatingChapters, radius: 20)
+                        .keyboardControls()
 
                     Button {
                         submitQuestion()

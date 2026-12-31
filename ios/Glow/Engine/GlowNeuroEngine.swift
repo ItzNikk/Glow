@@ -1,6 +1,59 @@
 import Foundation
 import Combine
 
+/// Shared tokenizer and light stemmer used by both `GlowNeuroEngine` and `FeedRanker`.
+enum GlowTextTokenizer {
+    static let stopWords: Set<String> = [
+        "the", "and", "for", "with", "that", "this", "from", "you", "your", "are", "was", "were",
+        "have", "has", "had", "not", "but", "what", "all", "can", "will", "just", "more", "how",
+        "why", "who", "when", "where", "new", "official", "video", "audio", "music", "live", "full",
+        "hd", "4k", "ft", "feat", "vs", "part", "ep", "episode", "out", "now", "about", "into",
+        "over", "after", "only", "very", "best", "top", "most", "make", "made", "one", "two"
+    ]
+
+    static func extractTokens(from video: VideoItem) -> [String] {
+        var tokens = tokenize(video.title)
+        if !video.channelName.isEmpty {
+            tokens.append(contentsOf: tokenize(video.channelName).prefix(2))
+        }
+        return Array(Set(tokens))
+    }
+
+    static func extractTokensWithDisplay(from video: VideoItem) -> [(stem: String, display: String)] {
+        var pairs = tokenizeWithDisplay(video.title)
+        if !video.channelName.isEmpty {
+            pairs.append(contentsOf: tokenizeWithDisplay(video.channelName).prefix(2))
+        }
+        var seen = Set<String>()
+        return pairs.filter { seen.insert($0.stem).inserted }
+    }
+
+    static func tokenize(_ text: String) -> [String] {
+        tokenizeWithDisplay(text).map(\.stem)
+    }
+
+    static func tokenizeWithDisplay(_ text: String) -> [(stem: String, display: String)] {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .compactMap { raw in
+                let w = raw.trimmingCharacters(in: .whitespaces)
+                guard w.count >= 3, !stopWords.contains(w), !w.allSatisfy(\.isNumber) else { return nil }
+                return (lightStem(w), w)
+            }
+    }
+
+    /// Lightweight suffix stemmer matching Snowball basics without JVM Java files.
+    static func lightStem(_ word: String) -> String {
+        guard word.count > 4 else { return word }
+        for suffix in ["tions", "tion", "ings", "ing", "ments", "ment", "ness", "ers", "ies", "ed", "es", "s"] {
+            if word.hasSuffix(suffix), word.count - suffix.count >= 3 {
+                return String(word.dropLast(suffix.count))
+            }
+        }
+        return word
+    }
+}
+
 /// On-device recommendation engine ported from Flow Android's `GlowNeuroEngine` (`NeuroScoring.kt`).
 /// Credit: Flow Android Client (https://github.com/Flow-Tube/Flow) — GPL-3.0.
 @MainActor
@@ -91,17 +144,15 @@ final class GlowNeuroEngine: ObservableObject {
         var rejectionWeights: [String: Double] = [:]
         var lastRejectionDate: Date = Date()
         var sessionTopics: [String] = []
+        var topicDisplayNames: [String: String]? = nil
     }
 
     @Published private(set) var state = BrainState()
 
-    private let stopWords: Set<String> = [
-        "the", "and", "for", "with", "that", "this", "from", "you", "your", "are", "was", "were",
-        "have", "has", "had", "not", "but", "what", "all", "can", "will", "just", "more", "how",
-        "why", "who", "when", "where", "new", "official", "video", "audio", "music", "live", "full",
-        "hd", "4k", "ft", "feat", "vs", "part", "ep", "episode", "out", "now", "about", "into",
-        "over", "after", "only", "very", "best", "top", "most", "make", "made", "one", "two"
-    ]
+    private var suppressedVideoSet: Set<String> = []
+    private var suppressedChannelSet: Set<String> = []
+    private let ioQueue = DispatchQueue(label: "io.github.glow.neuro.io", qos: .utility)
+    private var pendingSaveWorkItem: DispatchWorkItem?
 
     private var activeProfileId: String = GlowProfile.defaultID
 
@@ -127,8 +178,12 @@ final class GlowNeuroEngine: ObservableObject {
         if saveCurrent {
             save()
         }
+        pendingSaveWorkItem?.cancel()
+        pendingSaveWorkItem = nil
         activeProfileId = id
         state = BrainState()
+        suppressedVideoSet = []
+        suppressedChannelSet = []
         load()
     }
 
@@ -138,8 +193,9 @@ final class GlowNeuroEngine: ObservableObject {
         guard LocalStore.shared.settings.neuroEnabled, !LocalStore.shared.isIncognito else { return }
         let weightScale = video.isShort ? Const.shortsLearningPenalty * 15.0 : 1.0
         let reward = max(0.05, min(1.0, completionRatio)) * weightScale
-        let tokens = extractTokens(from: video)
-        updateVectors(tokens: tokens, delta: reward)
+        let pairs = extractTokensWithDisplay(from: video)
+        let tokens = pairs.map(\.stem)
+        updateVectors(tokensWithDisplay: pairs, delta: reward)
         updateChannel(id: video.channelId, name: video.channelName, target: 0.65 + (0.35 * completionRatio))
         state.completionByVideo[video.id] = max(state.completionByVideo[video.id] ?? 0, completionRatio)
         state.totalInteractions += 1
@@ -152,7 +208,7 @@ final class GlowNeuroEngine: ObservableObject {
 
     func recordLike(video: VideoItem) {
         guard LocalStore.shared.settings.neuroEnabled, !LocalStore.shared.isIncognito else { return }
-        updateVectors(tokens: extractTokens(from: video), delta: 0.55)
+        updateVectors(tokensWithDisplay: extractTokensWithDisplay(from: video), delta: 0.55)
         updateChannel(id: video.channelId, name: video.channelName, target: 0.95)
         state.totalInteractions += 1
         save()
@@ -161,14 +217,19 @@ final class GlowNeuroEngine: ObservableObject {
     /// Strong explicit positive signal triggered from the three-dot "Interested" action.
     func recordInterested(video: VideoItem) {
         guard !LocalStore.shared.isIncognito else { return }
-        let tokens = extractTokens(from: video)
-        updateVectors(tokens: tokens, delta: 1.6, bucketDelta: 1.1)
+        let pairs = extractTokensWithDisplay(from: video)
+        let tokens = pairs.map(\.stem)
+        updateVectors(tokensWithDisplay: pairs, delta: 1.6, bucketDelta: 1.1)
         for tok in tokens {
             state.rejectionWeights.removeValue(forKey: tok)
         }
-        state.suppressedVideoIDs.removeAll(where: { $0 == video.id })
+        if suppressedVideoSet.remove(video.id) != nil {
+            state.suppressedVideoIDs.removeAll(where: { $0 == video.id })
+        }
         if !video.channelId.isEmpty {
-            state.suppressedChannelIDs.removeAll(where: { $0 == video.channelId })
+            if suppressedChannelSet.remove(video.channelId) != nil {
+                state.suppressedChannelIDs.removeAll(where: { $0 == video.channelId })
+            }
             updateChannel(id: video.channelId, name: video.channelName, target: 0.95)
         }
         state.sessionTopics.append(contentsOf: tokens.prefix(4))
@@ -196,8 +257,7 @@ final class GlowNeuroEngine: ObservableObject {
 
     func recordSearch(query: String) {
         guard LocalStore.shared.settings.neuroEnabled, !LocalStore.shared.isIncognito else { return }
-        let tokens = tokenize(query)
-        updateVectors(tokens: tokens, delta: 0.25)
+        updateVectors(tokensWithDisplay: GlowTextTokenizer.tokenizeWithDisplay(query), delta: 0.25)
         save()
     }
 
@@ -211,8 +271,8 @@ final class GlowNeuroEngine: ObservableObject {
             let recencyWeight = max(0.18, exp(-ageDays / 180.0))
             let weightScale = item.video.isShort ? 0.25 : 1.0
             let delta = 0.65 * recencyWeight * weightScale
-            let tokens = extractTokens(from: item.video)
-            updateVectors(tokens: tokens, delta: delta, bucketDate: item.date)
+            let pairs = extractTokensWithDisplay(from: item.video)
+            updateVectors(tokensWithDisplay: pairs, delta: delta, bucketDate: item.date)
             if !item.video.channelId.isEmpty {
                 updateChannel(id: item.video.channelId, name: item.video.channelName, target: 0.65 + (0.25 * recencyWeight))
             }
@@ -229,8 +289,7 @@ final class GlowNeuroEngine: ObservableObject {
     func recordBatchSearches(_ queries: [String]) {
         guard !queries.isEmpty, !LocalStore.shared.isIncognito else { return }
         for query in queries {
-            let tokens = tokenize(query)
-            updateVectors(tokens: tokens, delta: 0.22)
+            updateVectors(tokensWithDisplay: GlowTextTokenizer.tokenizeWithDisplay(query), delta: 0.22)
         }
         save()
     }
@@ -270,8 +329,8 @@ final class GlowNeuroEngine: ObservableObject {
             documentFrequency: state.documentFrequency,
             totalInteractions: state.totalInteractions,
             totalDocuments: state.totalDocuments,
-            suppressedVideoIDs: Set(state.suppressedVideoIDs),
-            suppressedChannelIDs: Set(state.suppressedChannelIDs),
+            suppressedVideoIDs: suppressedVideoSet,
+            suppressedChannelIDs: suppressedChannelSet,
             impressionCounts: state.impressionCounts,
             completionByVideo: state.completionByVideo,
             rejectionWeights: state.rejectionWeights,
@@ -284,7 +343,7 @@ final class GlowNeuroEngine: ObservableObject {
     }
 
     func isSuppressed(videoId: String, channelId: String) -> Bool {
-        state.suppressedVideoIDs.contains(videoId) || (!channelId.isEmpty && state.suppressedChannelIDs.contains(channelId))
+        suppressedVideoSet.contains(videoId) || (!channelId.isEmpty && suppressedChannelSet.contains(channelId))
     }
 
     func recordNotInterested(video: VideoItem) {
@@ -300,10 +359,11 @@ final class GlowNeuroEngine: ObservableObject {
             state.rejectionWeights[tok] = (state.rejectionWeights[tok] ?? 0) + 1.0
         }
         state.lastRejectionDate = Date()
-        if !state.suppressedVideoIDs.contains(video.id) {
+        if suppressedVideoSet.insert(video.id).inserted {
             state.suppressedVideoIDs.append(video.id)
             if state.suppressedVideoIDs.count > Const.maxSuppressedVideos {
                 state.suppressedVideoIDs.removeFirst(state.suppressedVideoIDs.count - Const.maxSuppressedVideos)
+                suppressedVideoSet = Set(state.suppressedVideoIDs)
             }
         }
         save()
@@ -311,10 +371,11 @@ final class GlowNeuroEngine: ObservableObject {
 
     func blockChannel(channelId: String, name: String) {
         guard !channelId.isEmpty, !LocalStore.shared.isIncognito else { return }
-        if !state.suppressedChannelIDs.contains(channelId) {
+        if suppressedChannelSet.insert(channelId).inserted {
             state.suppressedChannelIDs.append(channelId)
             if state.suppressedChannelIDs.count > Const.maxSuppressedChannels {
                 state.suppressedChannelIDs.removeFirst(state.suppressedChannelIDs.count - Const.maxSuppressedChannels)
+                suppressedChannelSet = Set(state.suppressedChannelIDs)
             }
         }
         state.channelScores[channelId] = 0.0
@@ -339,8 +400,8 @@ final class GlowNeuroEngine: ObservableObject {
         guard LocalStore.shared.settings.neuroEnabled else { return candidates }
         decayRejectionsIfNeeded()
 
-        let suppressedVideos = Set(state.suppressedVideoIDs)
-        let suppressedChannels = Set(state.suppressedChannelIDs)
+        let suppressedVideos = suppressedVideoSet
+        let suppressedChannels = suppressedChannelSet
         let bucketKey = TimeBucket.current().rawValue
         let bucketVector = state.bucketTopics[bucketKey] ?? [:]
         let isColdStart = state.totalInteractions < Const.coldStartThreshold
@@ -434,12 +495,36 @@ final class GlowNeuroEngine: ObservableObject {
 
     // MARK: - Discovery & Transparency Dashboard
 
+    func displayTopic(for stem: String) -> String {
+        let key = stem.lowercased()
+        return state.topicDisplayNames?[key] ?? key
+    }
+
+    /// Natural unstemmed search queries built from top learned topics and top channels.
+    var topTopicDisplayQueries: [String] {
+        var queries: [String] = []
+        var seen = Set<String>()
+        for (stem, _) in topTopics.prefix(10) {
+            let word = displayTopic(for: stem).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard word.count >= 3, seen.insert(word.lowercased()).inserted else { continue }
+            queries.append(word)
+        }
+        // Pair top channel names with a topic or "new" so searches surface relevant creator videos too.
+        for ch in topChannels.prefix(3) where ch.score >= 0.58 {
+            let name = ch.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty, name != ch.id, seen.insert(name.lowercased()).inserted {
+                queries.append(name)
+            }
+        }
+        return queries
+    }
+
     func discoveryChips(limit: Int = 8) -> [String] {
         let top = state.globalTopics
             .filter { $0.value > 0.1 }
             .sorted { $0.value > $1.value }
             .prefix(limit)
-            .map { $0.key.capitalized }
+            .map { displayTopic(for: $0.key).capitalized }
         if !top.isEmpty { return top }
         return ["Tech", "Music", "Science", "Gaming", "Design", "Podcasts", "Documentaries"]
     }
@@ -539,12 +624,14 @@ final class GlowNeuroEngine: ObservableObject {
     }
 
     func unblockChannel(id: String) {
+        suppressedChannelSet.remove(id)
         state.suppressedChannelIDs.removeAll(where: { $0 == id })
         state.channelScores[id] = Const.neutralChannelScore
         save()
     }
 
     func clearSuppressedVideos() {
+        suppressedVideoSet.removeAll()
         state.suppressedVideoIDs.removeAll()
         save()
     }
@@ -559,6 +646,8 @@ final class GlowNeuroEngine: ObservableObject {
 
     func reset() {
         state = BrainState()
+        suppressedVideoSet = []
+        suppressedChannelSet = []
         save()
     }
 
@@ -576,52 +665,59 @@ final class GlowNeuroEngine: ObservableObject {
         dec.dateDecodingStrategy = .iso8601
         guard let decoded = try? dec.decode(BrainState.self, from: data) else { return false }
         state = decoded
+        rebuildSuppressionSets()
         save()
         return true
     }
 
     // MARK: - Internal Math
 
+    private func rebuildSuppressionSets() {
+        suppressedVideoSet = Set(state.suppressedVideoIDs)
+        suppressedChannelSet = Set(state.suppressedChannelIDs)
+    }
+
     private func extractTokens(from video: VideoItem) -> [String] {
-        var tokens = tokenize(video.title)
-        if !video.channelName.isEmpty {
-            tokens.append(contentsOf: tokenize(video.channelName).prefix(2))
-        }
-        return Array(Set(tokens))
+        GlowTextTokenizer.extractTokens(from: video)
+    }
+
+    private func extractTokensWithDisplay(from video: VideoItem) -> [(stem: String, display: String)] {
+        GlowTextTokenizer.extractTokensWithDisplay(from: video)
     }
 
     private func tokenize(_ text: String) -> [String] {
-        let lowered = text.lowercased()
-        let parts = lowered.components(separatedBy: CharacterSet.alphanumerics.inverted)
-        return parts.compactMap { raw in
-            let w = raw.trimmingCharacters(in: .whitespaces)
-            guard w.count >= 3, !stopWords.contains(w), !w.allSatisfy(\.isNumber) else { return nil }
-            return lightStem(w)
-        }
-    }
-
-    /// Lightweight suffix stemmer matching Snowball basics without JVM Java files.
-    private func lightStem(_ word: String) -> String {
-        guard word.count > 4 else { return word }
-        for suffix in ["tions", "tion", "ings", "ing", "ments", "ment", "ness", "ers", "ies", "ed", "es", "s"] {
-            if word.hasSuffix(suffix), word.count - suffix.count >= 3 {
-                return String(word.dropLast(suffix.count))
-            }
-        }
-        return word
+        GlowTextTokenizer.tokenize(text)
     }
 
     private func updateVectors(tokens: [String], delta: Double, bucketDelta: Double? = nil, bucketDate: Date = Date()) {
+        updateVectors(tokensWithDisplay: tokens.map { ($0, $0) }, delta: delta, bucketDelta: bucketDelta, bucketDate: bucketDate, updateDisplay: false)
+    }
+
+    private func updateVectors(
+        tokensWithDisplay pairs: [(stem: String, display: String)],
+        delta: Double,
+        bucketDelta: Double? = nil,
+        bucketDate: Date = Date(),
+        updateDisplay: Bool = true
+    ) {
         let bucket = TimeBucket.current(date: bucketDate).rawValue
         var bucketMap = state.bucketTopics[bucket] ?? [:]
         state.totalDocuments += 1
 
-        for tok in tokens {
+        var displayMap = state.topicDisplayNames ?? [:]
+        for (tok, display) in pairs {
             let newGlobal = max(0, (state.globalTopics[tok] ?? 0) + delta)
             if newGlobal < 0.001 {
                 state.globalTopics.removeValue(forKey: tok)
             } else {
                 state.globalTopics[tok] = min(50.0, newGlobal)
+                if updateDisplay && delta > 0 && display.count >= 3 {
+                    // Prefer the longer natural surface form (e.g. "programming" over "program").
+                    let existing = displayMap[tok]
+                    if existing == nil || display.count > existing!.count {
+                        displayMap[tok] = display
+                    }
+                }
             }
 
             let bDelta = bucketDelta ?? delta
@@ -633,6 +729,11 @@ final class GlowNeuroEngine: ObservableObject {
             }
             state.documentFrequency[tok] = (state.documentFrequency[tok] ?? 0) + 1
         }
+        if displayMap.count > 600 {
+            let topKeys = Set(state.globalTopics.sorted { $0.value > $1.value }.prefix(400).map(\.key))
+            displayMap = displayMap.filter { topKeys.contains($0.key) }
+        }
+        state.topicDisplayNames = displayMap
         state.bucketTopics[bucket] = bucketMap
     }
 
@@ -659,7 +760,8 @@ final class GlowNeuroEngine: ObservableObject {
             let idf = log(1.0 + docs / df)
             dot += weight * idf
         }
-        let norm = sqrt(Double(tokens.count)) * max(1.0, sqrt(vector.values.reduce(0) { $0 + $1 * $1 }))
+        let topEnergy = vector.values.sorted(by: >).prefix(12).reduce(0.0) { $0 + $1 * $1 }
+        let norm = sqrt(Double(tokens.count)) * max(1.0, sqrt(topEnergy))
         return min(1.0, dot / norm)
     }
 
@@ -684,13 +786,21 @@ final class GlowNeuroEngine: ObservableObject {
         dec.dateDecodingStrategy = .iso8601
         if let loaded = try? dec.decode(BrainState.self, from: data) {
             state = loaded
+            rebuildSuppressionSets()
         }
     }
 
     private func save() {
-        let enc = JSONEncoder()
-        enc.dateEncodingStrategy = .iso8601
-        guard let data = try? enc.encode(state) else { return }
-        try? data.write(to: fileURL, options: [.atomic])
+        let snapshot = state
+        let targetURL = fileURL
+        pendingSaveWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            let enc = JSONEncoder()
+            enc.dateEncodingStrategy = .iso8601
+            guard let data = try? enc.encode(snapshot) else { return }
+            try? data.write(to: targetURL, options: [.atomic])
+        }
+        pendingSaveWorkItem = work
+        ioQueue.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 }

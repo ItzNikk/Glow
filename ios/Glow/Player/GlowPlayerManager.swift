@@ -11,6 +11,33 @@ private final class PlaybackClock {
     var seconds: Double = 0
 }
 
+enum MusicAudioQuality: String, CaseIterable, Identifiable {
+    case auto
+    case high
+    case standard
+    case dataSaver
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return "Auto"
+        case .high: return "High"
+        case .standard: return "Standard"
+        case .dataSaver: return "Data Saver"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .auto: return "Auto"
+        case .high: return "High"
+        case .standard: return "Std"
+        case .dataSaver: return "Low"
+        }
+    }
+}
+
 struct AudioTrackChoice: Identifiable, Equatable {
     let id: String
     let displayName: String
@@ -52,6 +79,17 @@ final class GlowPlayerManager: ObservableObject {
             UserDefaults.standard.set(crossfadeSeconds, forKey: "music.crossfadeSeconds")
         }
     }
+    @Published var musicAudioQuality: MusicAudioQuality = {
+        if let raw = UserDefaults.standard.string(forKey: "music.audioQuality"),
+           let parsed = MusicAudioQuality(rawValue: raw) {
+            return parsed
+        }
+        return .auto
+    }() {
+        didSet {
+            UserDefaults.standard.set(musicAudioQuality.rawValue, forKey: "music.audioQuality")
+        }
+    }
 
     // MARK: - Published State
 
@@ -79,8 +117,8 @@ final class GlowPlayerManager: ObservableObject {
     @Published var playbackSpeed: Double = 1.0 { didSet { crossfade.cancel() } }
     @Published var isMutedBySponsorBlock: Bool = false
 
-    @Published var queue: [VideoItem] = [] { didSet { crossfade.cancel() } }
-    @Published var queueIndex: Int = -1 { didSet { crossfade.cancel() } }
+    @Published var queue: [VideoItem] = [] { didSet { crossfade.cancelIfTargetDiffers(from: nextForCrossfade?.id) } }
+    @Published var queueIndex: Int = -1 { didSet { crossfade.cancelIfTargetDiffers(from: nextForCrossfade?.id) } }
     @Published var shuffleEnabled: Bool = false { didSet { crossfade.cancel() } }
     @Published var repeatMode: RepeatMode = .off { didSet { crossfade.cancel() } }
 
@@ -380,6 +418,50 @@ final class GlowPlayerManager: ObservableObject {
         }
     }
 
+    func removeFromQueue(id: String) {
+        guard id != currentVideo?.id, let idx = queue.firstIndex(where: { $0.id == id }) else { return }
+        queue.remove(at: idx)
+        if let cur = currentVideo, let newIdx = queue.firstIndex(where: { $0.id == cur.id }) {
+            queueIndex = newIdx
+        }
+        showToast("Removed from queue")
+    }
+
+    func moveToPlayNext(_ item: VideoItem) {
+        enqueue([item], playNext: true)
+    }
+
+    func moveToEndOfQueue(_ item: VideoItem) {
+        guard item.id != currentVideo?.id else { return }
+        var updated = queue
+        updated.removeAll { $0.id == item.id }
+        updated.append(item)
+        queue = updated
+        queueIndex = updated.firstIndex { $0.id == currentVideo?.id } ?? -1
+        showToast("Moved to end")
+    }
+
+    func clearUpcomingQueue() {
+        guard let cur = currentVideo else {
+            queue = []
+            queueIndex = -1
+            return
+        }
+        if let current = queue.firstIndex(where: { $0.id == cur.id }) {
+            queue = Array(queue.prefix(current + 1))
+            queueIndex = current
+        } else {
+            queue = [cur]
+            queueIndex = 0
+        }
+        radioTask?.cancel()
+        radioTask = nil
+        waitingForRadio = false
+        crossfade.cancel()
+        radioNext = nil
+        showToast("Cleared upcoming queue")
+    }
+
     func moveInQueue(from source: IndexSet, to destination: Int) {
         queue.move(fromOffsets: source, toOffset: destination)
         if let cur = currentVideo, let idx = queue.firstIndex(where: { $0.id == cur.id }) {
@@ -456,9 +538,14 @@ final class GlowPlayerManager: ObservableObject {
         player.isMuted = false
 
         if let prepared {
+            let oldPlayer = player
             statusObservation?.invalidate()
-            if let timeObserver { player.removeTimeObserver(timeObserver) }
+            windowObservation?.invalidate()
+            timeControlObservation?.invalidate()
+            if let timeObserver { oldPlayer.removeTimeObserver(timeObserver) }
             player = prepared.player
+            oldPlayer.pause()
+            oldPlayer.replaceCurrentItem(with: nil)
             configureTimeObserver()
             observePlayerState(player)
             configureBackgroundPlaybackPolicy(on: player)
@@ -466,7 +553,8 @@ final class GlowPlayerManager: ObservableObject {
             if let seconds = prepared.resolution?.durationSeconds, seconds > 0 {
                 duration = Double(seconds)
             }
-            selectedQuality = prepared.resolution?.audioOptions.first
+            selectedQuality = prepared.selectedOption
+                ?? Self.pickAudioOption(from: prepared.resolution?.audioOptions ?? [], quality: musicAudioQuality)
             sponsorSegments = prepared.segments
             let elapsed = player.currentTime().seconds
             currentTime = elapsed.isFinite ? elapsed : 0
@@ -543,7 +631,8 @@ final class GlowPlayerManager: ObservableObject {
             let preferredCap = settings.preferredQuality
             activeQualityCap = preferredCap
             if audioOnly || preferredCap == .audioOnly {
-                picked = resolution.audioOptions.first ?? resolution.videoOptions.first
+                picked = Self.pickAudioOption(from: resolution.audioOptions, quality: musicAudioQuality)
+                    ?? resolution.videoOptions.first
             } else if let hls = resolution.videoOptions.first(where: { $0.isHLS }), settings.preferHLS || isLiveStream {
                 picked = hls
             } else if preferredCap != .auto,
@@ -646,7 +735,8 @@ final class GlowPlayerManager: ObservableObject {
         userAgent: String?,
         resumeSeconds: Double,
         qualityCap: VideoQualityCap = .auto,
-        token: UUID? = nil
+        token: UUID? = nil,
+        autoplay: Bool = true
     ) {
         crossfade.cancel()
         statusObservation?.invalidate()
@@ -682,13 +772,11 @@ final class GlowPlayerManager: ObservableObject {
                         self.updateLiveWindow(observedItem)
                     } else {
                         self.refreshDuration(observedItem)
-                        if resumeSeconds > 5 && resumeSeconds < self.duration - 5 {
+                        if (token == nil && resumeSeconds > 0) || (resumeSeconds > 5 && resumeSeconds < self.duration - 5) {
                             self.seek(to: resumeSeconds)
                         }
                     }
-                    self.player.play()
-                    self.player.rate = Float(self.playbackSpeed)
-                    self.isPlaying = true
+                    if self.isPlaying { self.player.rate = Float(self.playbackSpeed) }
                     self.updateNowPlayingPlaybackState()
                     Task { @MainActor in
                         await self.refreshAvailableAudioTracks(for: observedItem)
@@ -728,9 +816,8 @@ final class GlowPlayerManager: ObservableObject {
                 }
             }
         }
-        player.play()
-        player.rate = Float(playbackSpeed)
-        isPlaying = true
+        isPlaying = autoplay
+        player.rate = autoplay ? Float(playbackSpeed) : 0
     }
 
     private func retryCurrentStream(video: VideoItem, resumeSeconds: Double, token: UUID) async {
@@ -742,7 +829,8 @@ final class GlowPlayerManager: ObservableObject {
             currentResolution = resolution
             let picked: StreamOption?
             if isAudioMode || activeQualityCap == .audioOnly {
-                picked = resolution.audioOptions.first ?? resolution.videoOptions.first
+                picked = Self.pickAudioOption(from: resolution.audioOptions, quality: musicAudioQuality)
+                    ?? resolution.videoOptions.first
             } else {
                 picked = resolution.videoOptions.first ?? resolution.audioOptions.first
             }
@@ -779,6 +867,66 @@ final class GlowPlayerManager: ObservableObject {
         }
     }
 
+    static func pickAudioOption(from options: [StreamOption], quality: MusicAudioQuality) -> StreamOption? {
+        guard !options.isEmpty else { return nil }
+        let audioPool = options.filter(\.isAudioOnly)
+        let pool = audioPool.isEmpty ? options : audioPool
+        let originals = pool.filter {
+            $0.isDefaultAudioTrack || ($0.audioTrackName?.localizedCaseInsensitiveContains("original") == true)
+        }
+        let candidates = (originals.isEmpty ? pool : originals).sorted { lhs, rhs in
+            if lhs.bitrate != rhs.bitrate { return lhs.bitrate > rhs.bitrate }
+            return !lhs.isHLS && rhs.isHLS
+        }
+        guard let highest = candidates.first, let lowest = candidates.last else { return nil }
+        switch quality {
+        case .high:
+            return highest
+        case .auto:
+            if ProcessInfo.processInfo.isLowPowerModeEnabled {
+                return candidates.min(by: { abs($0.bitrate - 128_000) < abs($1.bitrate - 128_000) }) ?? highest
+            }
+            return highest
+        case .standard:
+            return candidates.min(by: { abs($0.bitrate - 128_000) < abs($1.bitrate - 128_000) }) ?? highest
+        case .dataSaver:
+            let usable = candidates.filter { $0.bitrate >= 48_000 }
+            return usable.last ?? lowest
+        }
+    }
+
+    var currentAudioQualityBadge: String {
+        if let opt = selectedQuality, opt.bitrate > 0 {
+            let kbps = Int((Double(opt.bitrate) / 1000.0).rounded())
+            if kbps > 0 {
+                return "\(musicAudioQuality.shortLabel) • \(kbps) kbps"
+            }
+        }
+        return musicAudioQuality.displayName
+    }
+
+    func setMusicAudioQuality(_ quality: MusicAudioQuality) {
+        musicAudioQuality = quality
+        crossfade.cancel()
+        guard isAudioMode, let resolution = currentResolution,
+              let next = Self.pickAudioOption(from: resolution.audioOptions, quality: quality) else {
+            showToast("Audio quality: \(quality.displayName)")
+            return
+        }
+        if next.id == selectedQuality?.id {
+            showToast("Audio quality: \(quality.displayName)")
+            return
+        }
+        let wasPlaying = isPlaying
+        let position = currentTime
+        selectedQuality = next
+        if let url = next.parsedURL {
+            startAsset(url: url, userAgent: next.userAgent, resumeSeconds: position, qualityCap: .audioOnly, autoplay: wasPlaying)
+        }
+        let kbps = next.bitrate > 0 ? " (\(Int((Double(next.bitrate) / 1000.0).rounded())) kbps)" : ""
+        showToast("Audio: \(quality.displayName)\(kbps)")
+    }
+
     func setQualityCap(_ cap: VideoQualityCap) {
         activeQualityCap = cap
         LocalStore.shared.settings.preferredQuality = cap
@@ -812,7 +960,7 @@ final class GlowPlayerManager: ObservableObject {
         let position = currentTime
         selectedQuality = option
         activeQualityCap = cap
-        startAsset(url: url, userAgent: option.userAgent, resumeSeconds: position, qualityCap: cap)
+        startAsset(url: url, userAgent: option.userAgent, resumeSeconds: position, qualityCap: cap, autoplay: isPlaying)
         showToast("Switched to \(option.label)")
     }
 
@@ -1279,7 +1427,7 @@ final class GlowPlayerManager: ObservableObject {
             self.radioTask = nil
             guard self.infiniteMusic, self.repeatMode == .off, !self.shuffleEnabled,
                   self.queue.last?.id == seed.id, self.queueIndex == self.queue.count - 1 else { return }
-            var song = MusicTaste(store: LocalStore.shared).rank(candidates, limit: 1).first
+            var song = MusicTaste(store: LocalStore.shared).rank(candidates, limit: 1, seedArtist: seed.channelName).first
             song?.isMusic = true
             self.radioNext = song
             if self.waitingForRadio {
@@ -1531,7 +1679,8 @@ final class GlowPlayerManager: ObservableObject {
                 let length = self.duration
                 if let next = self.nextForCrossfade, length > Double(self.crossfadeSeconds * 2) {
                     self.crossfade.update(source: self.player, next: next, remaining: length - secs,
-                                          seconds: Double(self.crossfadeSeconds))
+                                          seconds: Double(self.crossfadeSeconds),
+                                          quality: self.musicAudioQuality)
                 }
                 self.evaluateSponsorBlock(at: secs)
                 if Date().timeIntervalSince(self.lastSavedHistoryAt) > 10 {
