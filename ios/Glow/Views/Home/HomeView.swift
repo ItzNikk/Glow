@@ -279,6 +279,7 @@ struct HomeView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+        .enableInteractivePopGesture()
         .onAppear {
             if !didInitialLoad {
                 didInitialLoad = true

@@ -432,31 +432,34 @@ struct RouteDestinationView: View {
     let route: AppRoute
 
     var body: some View {
-        switch route {
-        case .channel(let id, let name):
-            ChannelView(channelId: id, fallbackName: name)
-        case .playlist(let id, let title):
-            PlaylistView(playlistId: id, fallbackTitle: title, localPlaylistId: nil)
-        case .localPlaylist(let id):
-            PlaylistView(playlistId: nil, fallbackTitle: "Playlist", localPlaylistId: id)
-        case .subscriptions:
-            SubscriptionsView()
-        case .tasteDashboard:
-            TasteDashboardView()
-        case .settings:
-            SettingsView()
-        case .downloads:
-            LibraryCollectionView(kind: .downloads)
-        case .history:
-            LibraryCollectionView(kind: .history)
-        case .favorites:
-            LibraryCollectionView(kind: .favorites)
-        case .bookmarkedShorts:
-            LibraryCollectionView(kind: .shorts)
-        case .notifications:
-            NotificationsView()
-        case .search:
-            SearchView()
+        Group {
+            switch route {
+            case .channel(let id, let name):
+                ChannelView(channelId: id, fallbackName: name)
+            case .playlist(let id, let title):
+                PlaylistView(playlistId: id, fallbackTitle: title, localPlaylistId: nil)
+            case .localPlaylist(let id):
+                PlaylistView(playlistId: nil, fallbackTitle: "Playlist", localPlaylistId: id)
+            case .subscriptions:
+                SubscriptionsView()
+            case .tasteDashboard:
+                TasteDashboardView()
+            case .settings:
+                SettingsView()
+            case .downloads:
+                LibraryCollectionView(kind: .downloads)
+            case .history:
+                LibraryCollectionView(kind: .history)
+            case .favorites:
+                LibraryCollectionView(kind: .favorites)
+            case .bookmarkedShorts:
+                LibraryCollectionView(kind: .shorts)
+            case .notifications:
+                NotificationsView()
+            case .search:
+                SearchView()
+            }
         }
+        .enableInteractivePopGesture()
     }
 }

@@ -31,9 +31,23 @@ struct GlowApp: App {
                         gl: store.settings.regionCode,
                         hl: store.settings.languageCode
                     )
+                }
+                .task(id: scenePhase) {
+                    guard scenePhase == .active else { return }
+                    await notifier.refreshAuthorizationStatus()
                     if store.settings.subscriptionNotificationsEnabled {
                         notifier.scheduleBackgroundRefresh()
-                        await notifier.checkForNewUploads(sendLocalAlerts: true)
+                    }
+                    // Give the initial feed and any deep-linked playback first use of the network.
+                    do { try await Task.sleep(for: .seconds(5)) }
+                    catch { return }
+                    while !Task.isCancelled {
+                        if store.settings.subscriptionNotificationsEnabled,
+                           Date().timeIntervalSince(notifier.lastCheckedAt ?? .distantPast) >= 300 {
+                            await notifier.checkForNewUploads()
+                        }
+                        do { try await Task.sleep(for: .seconds(300)) }
+                        catch { return }
                     }
                 }
                 .onChange(of: scenePhase) { _, phase in

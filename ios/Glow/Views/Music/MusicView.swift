@@ -3,6 +3,7 @@ import SwiftUI
 struct MusicView: View {
     @EnvironmentObject private var player: GlowPlayerManager
     @EnvironmentObject private var store: LocalStore
+    @ObservedObject private var tasteStore = MusicTasteStore.shared
 
     @State private var shelves: [(title: String, items: [VideoItem])] = []
     @State private var selectedMood: String = "All"
@@ -12,10 +13,25 @@ struct MusicView: View {
     @State private var showMixBuilder = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var navigateToMusicSearchQuery: String? = nil
+    @State private var selectedArtist: MusicArtistBubble?
+    @State private var loadedTasteRevision: Int = -1
+    @State private var sessionLanguageHints: [String: String] = [:]
 
     private let moods: [String] = ["All", "Chill", "Workout", "Focus", "Party", "Sad", "Acoustic"]
 
+    private struct MusicArtistBubble: Identifiable, Hashable {
+        let id: String
+        let artistId: String
+        let name: String
+        let avatarURL: String
+        let isPreferred: Bool
+    }
+
     // MARK: - On-Device Personalized State
+
+    private var currentTaste: MusicTaste {
+        MusicTaste(store: store, extraLanguageHints: sessionLanguageHints)
+    }
 
     private var savedMusicSearches: [String] {
         store.isIncognito ? store.musicIncognitoSearches : store.musicRecentSearches
@@ -51,17 +67,63 @@ struct MusicView: View {
         }
     }
 
-    @State private var selectedArtist: VideoItem?
+    private var filteredShelves: [(title: String, items: [VideoItem])] {
+        guard !store.isIncognito else { return shelves }
+        let taste = currentTaste
+        return shelves.compactMap { shelf in
+            let visible = shelf.items.filter { !taste.isMutedTrack($0) }
+            return visible.isEmpty ? nil : (shelf.title, visible)
+        }
+    }
 
-    private var artistTracks: [VideoItem] {
+    private var artistBubbles: [MusicArtistBubble] {
         var seenNames = Set<String>()
-        var seenTracks = Set<String>()
-        var artists: [VideoItem] = []
-        for track in recentMusic + likedSongs + shelves.flatMap(\.items) {
-            let name = track.channelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !name.isEmpty, !seenTracks.contains(track.id), seenNames.insert(name).inserted else { continue }
-            seenTracks.insert(track.id)
-            artists.append(track)
+        var artists: [MusicArtistBubble] = []
+        let allKnownTracks = recentMusic + likedSongs + filteredShelves.flatMap(\.items)
+
+        if !store.isIncognito {
+            for pref in tasteStore.preferredArtists {
+                let key = pref.id
+                guard seenNames.insert(key).inserted else { continue }
+                let matchedTrack = allKnownTracks.first {
+                    (!pref.channelId.isEmpty && $0.channelId == pref.channelId) ||
+                    MusicTaste.normalizedArtist($0.channelName) == key
+                }
+                let artistId = !pref.channelId.isEmpty ? pref.channelId : (matchedTrack?.channelId ?? "")
+                let avatar = !pref.avatarURL.isEmpty
+                    ? pref.avatarURL
+                    : (matchedTrack?.channelAvatarURL ?? matchedTrack?.highResThumbnailURL?.absoluteString ?? "")
+                artists.append(
+                    MusicArtistBubble(
+                        id: "pref-\(key)",
+                        artistId: artistId,
+                        name: pref.name,
+                        avatarURL: avatar,
+                        isPreferred: true
+                    )
+                )
+                if artists.count == 16 { return artists }
+            }
+        }
+
+        for track in allKnownTracks {
+            let rawName = track.channelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = MusicTaste.normalizedArtist(rawName)
+            guard !key.isEmpty,
+                  store.isIncognito || !tasteStore.isMuted(name: rawName, channelId: track.channelId),
+                  seenNames.insert(key).inserted else { continue }
+            let avatar = !track.channelAvatarURL.isEmpty
+                ? track.channelAvatarURL
+                : (track.highResThumbnailURL?.absoluteString ?? "")
+            artists.append(
+                MusicArtistBubble(
+                    id: "track-\(key)",
+                    artistId: track.channelId,
+                    name: rawName,
+                    avatarURL: avatar,
+                    isPreferred: false
+                )
+            )
             if artists.count == 16 { break }
         }
         return artists
@@ -69,19 +131,27 @@ struct MusicView: View {
 
     private var topArtistSeeds: [String] {
         guard !store.isIncognito else { return [] }
+        var seeds: [String] = []
+        var seen = Set<String>()
+        for pref in tasteStore.preferredArtists {
+            if seen.insert(pref.id).inserted {
+                seeds.append(pref.name)
+            }
+        }
+
         var displayNames: [String: String] = [:]
         var scores: [String: Double] = [:]
         for track in likedSongs {
             let raw = track.channelName.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = MusicTaste.normalizedArtist(raw)
-            guard !key.isEmpty else { continue }
+            guard !key.isEmpty, !tasteStore.isMuted(name: raw, channelId: track.channelId) else { continue }
             displayNames[key] = displayNames[key] ?? raw
             scores[key, default: 0] += 3.5
         }
         for entry in store.history.lazy.filter({ $0.video.isMusic }).prefix(60) {
             let raw = entry.video.channelName.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = MusicTaste.normalizedArtist(raw)
-            guard !key.isEmpty else { continue }
+            guard !key.isEmpty, !tasteStore.isMuted(name: raw, channelId: entry.video.channelId) else { continue }
             displayNames[key] = displayNames[key] ?? raw
             if entry.completionRatio >= 0.6 {
                 scores[key, default: 0] += 2.0
@@ -91,38 +161,41 @@ struct MusicView: View {
                 scores[key, default: 0] += 0.6
             }
         }
-        return scores
-            .filter { $0.value > 0 }
-            .sorted { $0.value > $1.value }
-            .prefix(2)
-            .compactMap { displayNames[$0.key] }
+        for item in scores.filter({ $0.value > 0 }).sorted(by: { $0.value > $1.value }) {
+            guard seen.insert(item.key).inserted, let name = displayNames[item.key] else { continue }
+            seeds.append(name)
+            if seeds.count >= 4 { break }
+        }
+        return Array(seeds.prefix(4))
     }
 
     private var personalSeeds: [String] {
         guard !store.isIncognito else { return [] }
         var seeds: [String] = []
         var seen = Set<String>()
+        for artist in topArtistSeeds {
+            let key = MusicTaste.normalizedArtist(artist)
+            if seen.insert(key).inserted { seeds.append(artist) }
+            if seeds.count >= 2 { return seeds }
+        }
         for q in store.musicRecentSearches.prefix(1) {
             let key = q.lowercased()
             if seen.insert(key).inserted { seeds.append(q) }
-        }
-        for artist in topArtistSeeds {
-            let key = artist.lowercased()
-            if seen.insert(key).inserted { seeds.append(artist) }
         }
         return Array(seeds.prefix(2))
     }
 
     private var smartMixTracks: [VideoItem] {
+        let taste = currentTaste
         var seen = Set<String>()
         var pool: [VideoItem] = []
         for list in [likedSongs, recentMusic, offlineSongs] {
-            for item in list where seen.insert(item.id).inserted {
+            for item in list where (store.isIncognito || !taste.isMutedTrack(item)) && seen.insert(item.id).inserted {
                 pool.append(item)
             }
         }
-        for shelf in shelves {
-            for item in shelf.items.prefix(8) where seen.insert(item.id).inserted {
+        for shelf in filteredShelves {
+            for item in shelf.items.prefix(10) where seen.insert(item.id).inserted {
                 pool.append(item)
             }
         }
@@ -133,14 +206,14 @@ struct MusicView: View {
         let watchedIDs = Set(recentMusic.map(\.id))
         var seen = Set<String>()
         var fresh: [VideoItem] = []
-        for shelf in shelves {
+        for shelf in filteredShelves {
             for item in shelf.items where !watchedIDs.contains(item.id) && seen.insert(item.id).inserted {
                 fresh.append(item)
-                if fresh.count >= 40 { break }
+                if fresh.count >= 48 { break }
             }
-            if fresh.count >= 40 { break }
+            if fresh.count >= 48 { break }
         }
-        return MusicTaste(store: store).rank(fresh, limit: 24)
+        return currentTaste.rank(fresh, limit: 24)
     }
 
     private func autoMixes(smart: [VideoItem]) -> [(id: String, title: String, subtitle: String, icon: String, color: Color, items: [VideoItem])] {
@@ -164,64 +237,35 @@ struct MusicView: View {
         return list
     }
 
-    private var sections: [(title: String, items: [VideoItem])] {
+    private func sections(from currentShelves: [(title: String, items: [VideoItem])]) -> [(title: String, items: [VideoItem])] {
         var local: [(title: String, items: [VideoItem])] = []
         if selectedMood == "All" && !store.isIncognito {
             if !recentMusic.isEmpty { local.append(("Listen again", recentMusic)) }
             if !likedSongs.isEmpty { local.append(("Liked songs", likedSongs)) }
             if !offlineSongs.isEmpty { local.append(("Downloads", offlineSongs)) }
         }
-        return local + shelves
+        return local + currentShelves
     }
 
     // MARK: - Body
 
     var body: some View {
         let currentSmartMix = smartMixTracks
-        let currentArtists = artistTracks
+        let currentArtists = artistBubbles
         let currentMixes = selectedMood == "All" ? autoMixes(smart: currentSmartMix) : []
-        let currentSections = sections
+        let currentShelves = filteredShelves
+        let currentSections = sections(from: currentShelves)
+
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
                 smartPlayBanner(hasTracks: !currentSmartMix.isEmpty)
 
-                Button {
-                    showMixBuilder = true
-                } label: {
-                    Label("Create a playlist with AI", systemImage: "sparkles")
-                }
-                .buttonStyle(.bordered)
-                .padding(.horizontal)
+                quickActionsRow
 
                 moodChipBar
 
                 if !currentArtists.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Artists").font(.title3.bold()).padding(.horizontal)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(alignment: .top, spacing: 14) {
-                                ForEach(currentArtists) { track in
-                                    Button {
-                                        selectedArtist = track
-                                    } label: {
-                                        VStack(spacing: 8) {
-                                            AsyncThumbView(
-                                                url: URL(string: track.channelAvatarURL) ?? track.highResThumbnailURL,
-                                                cornerRadius: 36,
-                                                maxPixelSize: 180
-                                            )
-                                            .frame(width: 72, height: 72)
-                                            .clipShape(Circle())
-                                            Text(track.channelName).font(.caption.weight(.medium))
-                                                .lineLimit(2).frame(width: 92)
-                                        }
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.horizontal)
-                        }
-                    }
+                    artistsSection(currentArtists)
                 }
 
                 if !savedMusicSearches.isEmpty && selectedMood == "All" {
@@ -236,11 +280,11 @@ struct MusicView: View {
                     playlistsSection
                 }
 
-                if isLoading && shelves.isEmpty {
+                if isLoading && currentShelves.isEmpty {
                     ProgressView("Loading Music…")
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 48)
-                } else if let errorMessage, shelves.isEmpty {
+                } else if let errorMessage, currentShelves.isEmpty {
                     VStack(spacing: 10) {
                         Text(errorMessage).font(.callout).foregroundStyle(.secondary)
                         Button("Retry") { Task { await loadMusic(force: true) } }
@@ -260,18 +304,29 @@ struct MusicView: View {
         }
         .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         .navigationTitle("Music")
-        .navigationDestination(item: $selectedArtist) { track in
+        .navigationDestination(item: $selectedArtist) { artist in
             MusicArtistView(
-                artistId: track.channelId,
-                fallbackName: track.channelName,
-                fallbackAvatarURL: track.channelAvatarURL,
-                knownSongs: shelves.flatMap(\.items)
+                artistId: artist.artistId,
+                fallbackName: artist.name,
+                fallbackAvatarURL: artist.avatarURL,
+                knownSongs: currentShelves.flatMap(\.items)
             )
         }
         .sheet(isPresented: $showMixBuilder) {
             MusicMixBuilder()
         }
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    MusicTasteView {
+                        Task { await loadMusic(force: true) }
+                    }
+                } label: {
+                    Label("Music Taste", systemImage: "slider.horizontal.3")
+                }
+                .accessibilityLabel("Customize Music taste")
+                .accessibilityValue(store.isIncognito ? "Paused in Incognito" : tasteStore.summaryLabel)
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 NavigationLink {
                     PlaybackQueue().navigationTitle("Queue")
@@ -301,6 +356,12 @@ struct MusicView: View {
         .refreshable {
             await loadMusic(force: true)
         }
+        .onAppear {
+            tasteStore.syncProfileIfNeeded(store.activeProfileId)
+            if loadedTasteRevision != -1 && loadedTasteRevision != tasteStore.revision && !isLoading {
+                Task { await loadMusic(force: true) }
+            }
+        }
         .task(id: selectedMood) {
             await loadMusic(force: true)
         }
@@ -326,6 +387,7 @@ struct MusicView: View {
             }
             .buttonStyle(.plain)
             .disabled(!hasTracks && isLoading)
+            .accessibilityHint("Plays songs ranked by your artists, languages, and listening history")
 
             Button {
                 startShufflePlay()
@@ -343,8 +405,130 @@ struct MusicView: View {
             }
             .buttonStyle(.plain)
             .disabled(!hasTracks)
+            .accessibilityHint("Shuffles tracks from your Music library and shelves")
         }
         .padding(.horizontal)
+    }
+
+    private var quickActionsRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    Button {
+                        showMixBuilder = true
+                    } label: {
+                        Label("Create a playlist with AI", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.bordered)
+
+                    NavigationLink {
+                        MusicTasteView {
+                            Task { await loadMusic(force: true) }
+                        }
+                    } label: {
+                        Label("Customize Taste", systemImage: "slider.horizontal.3")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(tasteStore.hasCustomTaste && !store.isIncognito ? .red : nil)
+                    .accessibilityLabel("Customize Music taste")
+                    .accessibilityValue(store.isIncognito ? "Paused in Incognito" : tasteStore.summaryLabel)
+                    .accessibilityHint("Edit preferred artists, muted artists, and song languages")
+                }
+                .padding(.horizontal)
+            }
+
+            if tasteStore.hasCustomTaste && !store.isIncognito {
+                NavigationLink {
+                    MusicTasteView {
+                        Task { await loadMusic(force: true) }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "music.note.list")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                        Text("Taste: \(tasteStore.summaryLabel)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal)
+                .accessibilityLabel("Active Music taste: \(tasteStore.summaryLabel)")
+                .accessibilityHint("Opens Music Taste editor")
+            }
+        }
+    }
+
+    private func artistsSection(_ currentArtists: [MusicArtistBubble]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Artists").font(.title3.bold()).padding(.horizontal)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(currentArtists) { artist in
+                        Button {
+                            selectedArtist = artist
+                        } label: {
+                            VStack(spacing: 8) {
+                                ChannelAvatarView(
+                                    channelId: artist.artistId,
+                                    channelName: artist.name,
+                                    avatarURL: artist.avatarURL,
+                                    size: 72
+                                )
+                                .overlay {
+                                    if artist.isPreferred {
+                                        Circle()
+                                            .strokeBorder(Color.red.opacity(0.8), lineWidth: 2)
+                                    }
+                                }
+                                Text(artist.name)
+                                    .font(.caption.weight(artist.isPreferred ? .semibold : .medium))
+                                    .lineLimit(2)
+                                    .frame(width: 92)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(artist.isPreferred ? "\(artist.name), preferred artist" : artist.name)
+                        .accessibilityHint("Opens artist songs and taste options")
+                        .contextMenu {
+                            if !store.isIncognito {
+                                if artist.isPreferred {
+                                    Button("Remove from preferred", systemImage: "star.slash") {
+                                        tasteStore.removeArtist(id: MusicTaste.normalizedArtist(artist.name))
+                                    }
+                                } else {
+                                    Button("Boost artist", systemImage: "sparkles") {
+                                        tasteStore.addOrBoostArtist(
+                                            name: artist.name,
+                                            channelId: artist.artistId,
+                                            avatarURL: artist.avatarURL
+                                        )
+                                    }
+                                }
+                                Button("Mute artist", systemImage: "hand.raised.slash") {
+                                    tasteStore.muteArtist(
+                                        name: artist.name,
+                                        channelId: artist.artistId,
+                                        avatarURL: artist.avatarURL
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
     }
 
     private var moodChipBar: some View {
@@ -368,6 +552,7 @@ struct MusicView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
             .padding(.horizontal)
@@ -459,6 +644,7 @@ struct MusicView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("\(mix.title), \(mix.subtitle)")
                         .contextMenu {
                             Button("Play next", systemImage: "text.insert") {
                                 player.enqueue(queueTracks(mix.items, smart: mix.id == "smart"), playNext: true)
@@ -551,6 +737,7 @@ struct MusicView: View {
                         .font(.caption.weight(.semibold))
                 }
                 .glowGlassButtonStyle()
+                .accessibilityLabel("Play \(title)")
             }
             .padding(.horizontal)
 
@@ -571,9 +758,12 @@ struct MusicView: View {
                                         .frame(width: 148, alignment: .leading)
                                 }
                             }
+                            .accessibilityLabel("\(track.title)\(track.channelName.isEmpty ? "" : ", by \(track.channelName)")")
+                            .accessibilityHint("Plays song")
+
                             if !track.channelName.isEmpty {
                                 Button {
-                                    selectedArtist = track
+                                    selectedArtist = artistBubble(for: track)
                                 } label: {
                                     Text(track.channelName)
                                         .font(.caption)
@@ -582,6 +772,7 @@ struct MusicView: View {
                                         .frame(width: 148, height: 30, alignment: .leading)
                                         .contentShape(Rectangle())
                                 }
+                                .accessibilityLabel("Artist \(track.channelName)")
                                 .accessibilityHint("Opens artist songs")
                             }
                         }
@@ -599,7 +790,34 @@ struct MusicView: View {
                             }
                             if !track.channelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 Button("View artist", systemImage: "music.mic") {
-                                    selectedArtist = track
+                                    selectedArtist = artistBubble(for: track)
+                                }
+                                if !store.isIncognito {
+                                    let isPreferred = tasteStore.artistPreference(
+                                        forName: track.channelName,
+                                        channelId: track.channelId
+                                    ).map { !$0.isMuted } ?? false
+                                    Button(
+                                        isPreferred ? "Remove artist from taste" : "Boost artist in taste",
+                                        systemImage: isPreferred ? "star.slash" : "sparkles"
+                                    ) {
+                                        if isPreferred {
+                                            tasteStore.removeArtist(id: MusicTaste.normalizedArtist(track.channelName))
+                                        } else {
+                                            tasteStore.addOrBoostArtist(
+                                                name: track.channelName,
+                                                channelId: track.channelId,
+                                                avatarURL: track.channelAvatarURL
+                                            )
+                                        }
+                                    }
+                                    Button("Mute artist", systemImage: "hand.raised.slash") {
+                                        tasteStore.muteArtist(
+                                            name: track.channelName,
+                                            channelId: track.channelId,
+                                            avatarURL: track.channelAvatarURL
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -612,8 +830,21 @@ struct MusicView: View {
 
     // MARK: - Actions
 
+    private func artistBubble(for track: VideoItem) -> MusicArtistBubble {
+        let cleanName = track.channelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = MusicTaste.normalizedArtist(cleanName)
+        let isPref = !store.isIncognito && tasteStore.preferredArtists.contains(where: { $0.id == key })
+        return MusicArtistBubble(
+            id: "selected-\(track.id)",
+            artistId: track.channelId,
+            name: cleanName,
+            avatarURL: track.channelAvatarURL,
+            isPreferred: isPref
+        )
+    }
+
     private func queueTracks(_ items: [VideoItem], smart: Bool = false) -> [VideoItem] {
-        let ordered = smart ? MusicTaste(store: store).rank(items, limit: 40) : items
+        let ordered = smart ? currentTaste.rank(items, limit: 40) : items
         return ordered.map { item in
             var song = item
             song.isMusic = true
@@ -622,7 +853,7 @@ struct MusicView: View {
     }
 
     private func startSmartPlay() {
-        let mix = MusicTaste(store: store).rank(smartMixTracks, limit: 40)
+        let mix = currentTaste.rank(smartMixTracks, limit: 40)
         guard let first = mix.first else { return }
         if player.shuffleEnabled { player.toggleShuffle() }
         GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
@@ -643,14 +874,66 @@ struct MusicView: View {
         if isLoading && !force { return }
         isLoading = true
         errorMessage = nil
+        tasteStore.syncProfileIfNeeded(store.activeProfileId)
+        let targetRevision = tasteStore.revision
         let moodArg = selectedMood == "All" ? nil : selectedMood
         let seedsArg = store.isIncognito ? [] : personalSeeds
+        let preferredArtists = store.isIncognito ? [] : tasteStore.preferredArtists
+        let prioritizedLanguages = store.isIncognito
+            ? []
+            : tasteStore.preferredLanguages.enumerated()
+                .sorted { lhs, rhs in
+                    let lScore = lhs.element.weight + max(0.0, 0.8 - Double(lhs.offset) * 0.2)
+                    let rScore = rhs.element.weight + max(0.0, 0.8 - Double(rhs.offset) * 0.2)
+                    return lScore > rScore
+                }
+                .map(\.element)
+
         defer { isLoading = false }
         do {
-            let fetched = try await InnerTubeService.shared.fetchMusicHome(seeds: seedsArg, mood: moodArg)
+            async let baseTask = InnerTubeService.shared.fetchMusicHome(seeds: seedsArg, mood: moodArg)
+
+            // Fetch dedicated shelves for persisted preferred languages and additional artists.
+            let languageTargets = Array(prioritizedLanguages.prefix(3))
+            let seedSet = Set(seedsArg.map(MusicTaste.normalizedArtist))
+            let artistTargets: [MusicArtistPreference] = {
+                if moodArg == nil {
+                    return Array(preferredArtists.filter { !seedSet.contains($0.id) }.prefix(2))
+                }
+                return Array(preferredArtists.prefix(2))
+            }()
+
+            async let customShelvesTask = fetchCustomTasteShelves(
+                languages: languageTargets,
+                artists: artistTargets,
+                mood: moodArg
+            )
+
+            let baseShelves = try await baseTask
+            let customShelves = await customShelvesTask
             try Task.checkCancellation()
-            if !fetched.isEmpty {
-                shelves = fetched
+
+            var updatedHints = sessionLanguageHints
+            for (langName, items) in customShelves.languageHints {
+                tasteStore.recordTrackLanguageHints(items, language: langName)
+                let normalizedLang = MusicTasteStore.normalizedLanguage(langName)
+                for item in items {
+                    updatedHints[item.id] = normalizedLang
+                }
+            }
+            sessionLanguageHints = updatedHints
+
+            let merged = mergeMusicShelves(
+                baseShelves: baseShelves,
+                languageShelves: customShelves.languageShelves,
+                artistShelves: customShelves.artistShelves,
+                hasCustomTaste: !store.isIncognito && (!preferredArtists.isEmpty || !prioritizedLanguages.isEmpty),
+                hints: updatedHints
+            )
+
+            if !merged.isEmpty {
+                shelves = merged
+                loadedTasteRevision = targetRevision
             } else if shelves.isEmpty {
                 errorMessage = "No music results returned right now."
             }
@@ -662,5 +945,103 @@ struct MusicView: View {
                 errorMessage = error.localizedDescription
             }
         }
+    }
+
+    private func fetchCustomTasteShelves(
+        languages: [MusicLanguagePreference],
+        artists: [MusicArtistPreference],
+        mood: String?
+    ) async -> (
+        languageShelves: [(title: String, items: [VideoItem])],
+        artistShelves: [(title: String, items: [VideoItem])],
+        languageHints: [(String, [VideoItem])]
+    ) {
+        guard !languages.isEmpty || !artists.isEmpty else {
+            return ([], [], [])
+        }
+
+        enum Kind: Sendable { case language(String), artist(String) }
+        var tasks: [(index: Int, kind: Kind, title: String, query: String)] = []
+        for lang in languages {
+            let query = mood.map { "\(lang.name) \($0) songs" } ?? "\(lang.name) top songs"
+            let title = mood.map { "\(lang.name) \($0) Picks" } ?? "\(lang.name) Picks"
+            tasks.append((tasks.count, .language(lang.name), title, query))
+        }
+        for artist in artists {
+            let query = mood.map { "\(artist.name) \($0) songs" } ?? "\(artist.name) songs"
+            let title = mood.map { "\(artist.name) · \($0)" } ?? "Because you like \(artist.name)"
+            tasks.append((tasks.count, .artist(artist.name), title, query))
+        }
+
+        var rawResults: [(index: Int, kind: Kind, title: String, items: [VideoItem])] = []
+        await withTaskGroup(of: (Int, Kind, String, [VideoItem]).self) { group in
+            for task in tasks {
+                group.addTask {
+                    let bundle = try? await InnerTubeService.shared.search(query: task.query, filter: .music)
+                    let items = Array((bundle?.videos ?? []).filter { !$0.isLive && !$0.isShort }.prefix(16))
+                    return (task.index, task.kind, task.title, items)
+                }
+            }
+            for await result in group where !result.3.isEmpty {
+                rawResults.append(result)
+            }
+        }
+
+        rawResults.sort { $0.index < $1.index }
+        var langShelves: [(title: String, items: [VideoItem])] = []
+        var artShelves: [(title: String, items: [VideoItem])] = []
+        var langHints: [(String, [VideoItem])] = []
+
+        for result in rawResults {
+            switch result.kind {
+            case .language(let langName):
+                langShelves.append((result.title, result.items))
+                langHints.append((langName, result.items))
+            case .artist:
+                artShelves.append((result.title, result.items))
+            }
+        }
+        return (langShelves, artShelves, langHints)
+    }
+
+    private func mergeMusicShelves(
+        baseShelves: [(title: String, items: [VideoItem])],
+        languageShelves: [(title: String, items: [VideoItem])],
+        artistShelves: [(title: String, items: [VideoItem])],
+        hasCustomTaste: Bool,
+        hints: [String: String]
+    ) -> [(title: String, items: [VideoItem])] {
+        let taste = MusicTaste(store: store, extraLanguageHints: hints)
+        var ordered: [(title: String, items: [VideoItem])] = []
+        var seenTitles = Set<String>()
+
+        func appendShelf(_ title: String, _ items: [VideoItem], rankShelf: Bool) {
+            let filtered = store.isIncognito ? items : items.filter { !taste.isMutedTrack($0) }
+            let finalItems = rankShelf ? taste.rankForShelf(filtered, limit: 16) : filtered
+            guard !finalItems.isEmpty else { return }
+            let titleKey = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard seenTitles.insert(titleKey).inserted else { return }
+            ordered.append((title, finalItems))
+        }
+
+        if hasCustomTaste {
+            let pool = (artistShelves + languageShelves + baseShelves).flatMap(\.items)
+            let rankedForYou = taste.rankForShelf(pool, limit: 18)
+            if !rankedForYou.isEmpty {
+                appendShelf("Picked for Your Taste", rankedForYou, rankShelf: false)
+            }
+        }
+
+        for shelf in artistShelves {
+            appendShelf(shelf.title, shelf.items, rankShelf: hasCustomTaste)
+        }
+        for shelf in languageShelves {
+            appendShelf(shelf.title, shelf.items, rankShelf: hasCustomTaste)
+        }
+        for shelf in baseShelves {
+            let isSeedShelf = shelf.title.lowercased().hasPrefix("because you like ")
+            appendShelf(shelf.title, shelf.items, rankShelf: hasCustomTaste || isSeedShelf)
+        }
+        return ordered
     }
 }

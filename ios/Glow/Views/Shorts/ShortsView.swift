@@ -730,6 +730,18 @@ struct ShortsView: View {
                         }
                         return 1.0
                     }()
+                    let maskWidth: CGFloat = {
+                        if let source = validSource {
+                            return source.width + (pageSize.width - source.width) * openT
+                        }
+                        return pageSize.width
+                    }()
+                    let maskHeight: CGFloat = {
+                        if let source = validSource {
+                            return source.height + (pageSize.height - source.height) * openT
+                        }
+                        return pageSize.height
+                    }()
                     let openOffsetX: CGFloat = {
                         if let source = validSource {
                             return (source.midX - containerGlobal.midX) * (1.0 - openT)
@@ -742,13 +754,13 @@ struct ShortsView: View {
                         }
                         return 0
                     }()
-                    let openCornerRadius: CGFloat = validSource != nil ? (16.0 * (1.0 - openT)) : (isClosingToOrigin ? 24.0 * (1.0 - openT) : 0)
+                    let openCornerRadius: CGFloat = validSource != nil ? (12.0 * (1.0 - openT)) : (isClosingToOrigin ? 24.0 * (1.0 - openT) : 0)
                     let openOpacity: Double = {
                         if isSlidingOutFromDrag {
                             return Double(max(0, 1.0 - backDragProgress * 0.92))
                         }
                         if validSource != nil {
-                            return isClosingToOrigin ? Double(0.15 + 0.85 * openT) : Double(0.76 + 0.24 * openT)
+                            return isClosingToOrigin ? Double(0.12 + 0.88 * openT) : Double(0.72 + 0.28 * openT)
                         }
                         return Double(openT)
                     }()
@@ -779,7 +791,13 @@ struct ShortsView: View {
                             topInset: topInset,
                             bottomInset: bottomInset
                         )
-                        .clipShape(RoundedRectangle(cornerRadius: finalCornerRadius, style: .continuous))
+                        .mask(
+                            RoundedRectangle(cornerRadius: finalCornerRadius / max(0.25, uniformOpenScale), style: .continuous)
+                                .frame(
+                                    width: max(1, maskWidth / max(0.25, uniformOpenScale)),
+                                    height: max(1, maskHeight / max(0.25, uniformOpenScale))
+                                )
+                        )
                         .overlay(
                             RoundedRectangle(cornerRadius: finalCornerRadius, style: .continuous)
                                 .stroke(Color.white.opacity(isBackGestureActive ? 0.22 : 0.0), lineWidth: 1)
@@ -1091,6 +1109,7 @@ struct ShortsView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, max(topInset, 20) + 6)
                 .frame(width: pageSize.width)
+                .opacity(Double(max(0, min(1, transitionProgress * 1.4 - 0.3))))
                 .transition(.opacity)
             }
 
@@ -1171,7 +1190,7 @@ struct ShortsView: View {
                 backDragProgress = 1.0
             }
         } else {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
                 backDragTranslation = .zero
                 backDragProgress = 0
                 transitionProgress = 0.0
@@ -1180,7 +1199,7 @@ struct ShortsView: View {
 
         closeTask?.cancel()
         closeTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 195_000_000)
+            try? await Task.sleep(nanoseconds: fromDrag ? 210_000_000 : 250_000_000)
             guard !Task.isCancelled, isClosingToOrigin else { return }
             controller.stop()
             player.returnFromShortsTick += 1
@@ -1255,6 +1274,7 @@ struct ShortsView: View {
                     topInset: topInset,
                     bottomInset: bottomInset,
                     isOverlayMode: isOverlayMode,
+                    chromeOpacity: Double(max(0, min(1, transitionProgress * 1.4 - 0.3))),
                     onTogglePlayPause: { controller.togglePlayPause() },
                     onToggleMute: { controller.toggleMute() },
                     onToggleFullscreen: { controller.isImmersiveFullscreen.toggle() },
@@ -1288,6 +1308,7 @@ private struct ShortCardView: View {
     let topInset: CGFloat
     let bottomInset: CGFloat
     let isOverlayMode: Bool
+    var chromeOpacity: Double = 1.0
     let onTogglePlayPause: () -> Void
     let onToggleMute: () -> Void
     let onToggleFullscreen: () -> Void
@@ -1681,6 +1702,7 @@ private struct ShortCardView: View {
             .padding(.horizontal, horizontalPad)
             .padding(.bottom, max(bottomInset, 20) + (isOverlayMode ? 24 : 74))
             .frame(width: viewportSize.width, alignment: .bottom)
+            .opacity(chromeOpacity)
             .transition(.opacity)
             }
         }

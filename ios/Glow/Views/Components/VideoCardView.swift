@@ -46,6 +46,7 @@ struct VideoCardView: View {
                 explanation: GlowFeedEngine.shared.explanation(for: video.id)
             )
             .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .task(id: video.id) {
             guard store.settings.deArrowEnabled else {

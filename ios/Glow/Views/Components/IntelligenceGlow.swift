@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Combine
 
 // Adapted from Jacob Mobin's AppleIntelligenceGlowEffect / IOS_LowPowerMode.swift.
@@ -41,12 +42,13 @@ extension View {
 
 private struct IntelligenceBorder: View {
     let radius: CGFloat
+    var screen = false
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     var body: some View {
-        let animate = phase == .active && !reduceMotion && !lowPower
+        let animate = (screen || phase == .active) && !reduceMotion && !lowPower
         TimelineView(.animation(minimumInterval: 1.0 / 15, paused: !animate)) { context in
             let time = context.date.timeIntervalSinceReferenceDate
             let angle = animate ? time.truncatingRemainder(dividingBy: 9) * 40 : 0
@@ -57,13 +59,72 @@ private struct IntelligenceBorder: View {
             let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
             ZStack {
                 if animate {
-                    shape.strokeBorder(gradient, lineWidth: 3).blur(radius: 4)
+                    shape.strokeBorder(gradient, lineWidth: screen ? 13 : 3).blur(radius: screen ? 12 : 4)
                 }
-                shape.strokeBorder(gradient, lineWidth: 1.5)
+                shape.strokeBorder(gradient, lineWidth: screen ? 4 : 1.5)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
             lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+    }
+}
+
+
+extension View {
+    func screenGlow(active: Bool) -> some View {
+        modifier(ActiveScreenGlow(active: active))
+    }
+}
+
+private struct ActiveScreenGlow: ViewModifier {
+    @Environment(\.scenePhase) private var phase
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        content.background {
+            if active && phase == .active {
+                ScreenGlowAnchor()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+// Attach to the presenting window so a partial-height sheet lights the entire display.
+private struct ScreenGlowAnchor: UIViewRepresentable {
+    func makeUIView(context: Context) -> Anchor { Anchor() }
+    func updateUIView(_ view: Anchor, context: Context) {}
+    static func dismantleUIView(_ view: Anchor, coordinator: ()) { view.detach() }
+
+    final class Anchor: UIView {
+        private var host: UIViewController?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            detach()
+            guard let window else { return }
+            let border = IntelligenceBorder(radius: window.safeAreaInsets.bottom > 0 ? 52 : 12, screen: true)
+                .ignoresSafeArea().accessibilityHidden(true)
+            let controller = UIHostingController(rootView: border)
+            host = controller
+            let overlay = controller.view!
+            overlay.backgroundColor = .clear
+            overlay.isUserInteractionEnabled = false
+            overlay.frame = window.bounds
+            overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            overlay.alpha = 0
+            window.addSubview(overlay)
+            UIView.animate(withDuration: 0.25) { overlay.alpha = 1 }
+        }
+
+        func detach() {
+            guard let controller = host else { return }
+            host = nil
+            UIView.animate(withDuration: 0.2, animations: {
+                controller.view.alpha = 0
+            }, completion: { _ in controller.view.removeFromSuperview() })
         }
     }
 }

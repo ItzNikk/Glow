@@ -182,8 +182,13 @@ final class GlowPlayerManager: ObservableObject {
     private var sleepTimerTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var resumePromptTask: Task<Void, Never>?
+    private var loadTask: Task<Void, Never>?
+    private var auxiliaryTask: Task<Void, Never>?
     private var currentLoadToken = UUID()
-    private var hasRetriedCurrentStream = false
+    private var streamRetryCount = 0
+    private var triedStreamOptionIDs: Set<String> = []
+    private var failedClientNames: Set<String> = []
+    private var lastAudioSessionMode: AVAudioSession.Mode?
     private var neuroWatchVideoID: String?
     private var neuroWatchHighestTier: Int = 0
     private var hlsAudioOptionMap: [String: AVMediaSelectionOption] = [:]
@@ -302,8 +307,10 @@ final class GlowPlayerManager: ObservableObject {
             }
         }
 
-        Task {
-            await loadAndStart(video: video, audioOnly: video.isMusic, startFromBeginning: startFromBeginning)
+        loadTask?.cancel()
+        auxiliaryTask?.cancel()
+        loadTask = Task { [weak self] in
+            await self?.loadAndStart(video: video, audioOnly: video.isMusic, startFromBeginning: startFromBeginning)
         }
     }
 
@@ -362,6 +369,11 @@ final class GlowPlayerManager: ObservableObject {
         }
         ordered.insert(copy, at: 0)
         // Pause main video/music playback cleanly while watching Shorts.
+        loadTask?.cancel()
+        loadTask = nil
+        auxiliaryTask?.cancel()
+        auxiliaryTask = nil
+        currentLoadToken = UUID()
         player.pause()
         isPlaying = false
         isUsingWebFallback = false
@@ -474,17 +486,21 @@ final class GlowPlayerManager: ObservableObject {
         crossfade.cancel()
         radioTask?.cancel()
         radioTask = nil
+        auxiliaryTask?.cancel()
+        auxiliaryTask = nil
         waitingForRadio = false
         radioAttempted = false
         radioNext = nil
         let token = UUID()
         currentLoadToken = token
-        hasRetriedCurrentStream = false
+        streamRetryCount = 0
+        triedStreamOptionIDs = []
+        failedClientNames = []
 
         evaluateSwitchOutcome()
         saveCurrentProgress()
-        // Detach the old timeline before resolving another song on the same player.
-        if prepared == nil && (video.isMusic || currentVideo?.isMusic == true) {
+        // Detach the old timeline before resolving the next video or song so it stops buffering immediately.
+        if prepared == nil {
             statusObservation?.invalidate()
             windowObservation?.invalidate()
             player.pause()
@@ -544,6 +560,7 @@ final class GlowPlayerManager: ObservableObject {
             timeControlObservation?.invalidate()
             if let timeObserver { oldPlayer.removeTimeObserver(timeObserver) }
             player = prepared.player
+            player.isMuted = false
             oldPlayer.pause()
             oldPlayer.replaceCurrentItem(with: nil)
             configureTimeObserver()
@@ -555,6 +572,9 @@ final class GlowPlayerManager: ObservableObject {
             }
             selectedQuality = prepared.selectedOption
                 ?? Self.pickAudioOption(from: prepared.resolution?.audioOptions ?? [], quality: musicAudioQuality)
+            if let selectedQuality {
+                triedStreamOptionIDs.insert(selectedQuality.id)
+            }
             sponsorSegments = prepared.segments
             let elapsed = player.currentTime().seconds
             currentTime = elapsed.isFinite ? elapsed : 0
@@ -571,18 +591,23 @@ final class GlowPlayerManager: ObservableObject {
                     }
                 }
             }
-            if prepared.resolution != nil {
-                let enabled = LocalStore.shared.settings.sponsorBlockEnabled
-                async let segments = fetchSponsorSegmentsIfEnabled(videoId: video.id, enabled: enabled)
-                async let next = InnerTubeService.shared.fetchWatchNext(videoId: video.id)
-                let metadata = try? await next
-                let fetched = await segments
-                guard currentLoadToken == token else { return }
-                sponsorSegments = fetched
-                relatedVideos = metadata?.related ?? []
-                chapters = metadata?.chapters ?? []
+            auxiliaryTask = Task { [weak self] in
+                guard let self else { return }
+                if prepared.resolution != nil {
+                    let enabled = LocalStore.shared.settings.sponsorBlockEnabled
+                    async let segments = self.fetchSponsorSegmentsIfEnabled(videoId: video.id, enabled: enabled)
+                    async let next = InnerTubeService.shared.fetchWatchNext(videoId: video.id)
+                    let metadata = try? await next
+                    let fetched = await segments
+                    guard self.currentLoadToken == token, !Task.isCancelled else { return }
+                    self.sponsorSegments = fetched
+                    self.relatedVideos = metadata?.related ?? []
+                    self.chapters = metadata?.chapters ?? []
+                    self.commentsToken = metadata?.commentsToken
+                }
+                await self.fetchLyricsForCurrent()
+                self.prefetchNextMusicTrackIfNeeded(token: token)
             }
-            await fetchLyricsForCurrent()
             return
         }
 
@@ -594,19 +619,28 @@ final class GlowPlayerManager: ObservableObject {
             startAsset(url: localURL, userAgent: nil, resumeSeconds: resume, token: token)
             isLoading = false
             updateNowPlaying(video: video)
+            if audioOnly || video.isMusic {
+                auxiliaryTask = Task { [weak self] in
+                    guard let self, self.currentLoadToken == token, !Task.isCancelled else { return }
+                    await self.fetchLyricsForCurrent()
+                    self.prefetchNextMusicTrackIfNeeded(token: token)
+                }
+            }
             return
         }
 
-        // 2) Resolve InnerTube stream + extras in parallel.
+        // 2) Prioritize InnerTube stream resolution so AVPlayer begins buffering immediately
+        // without competing with WatchNext / RYD / Lyrics requests during startup.
         let settings = LocalStore.shared.settings
-        async let streamTask = InnerTubeService.shared.resolveStreams(videoId: video.id, preferHLS: settings.preferHLS)
-        async let nextTask: (related: [VideoItem], chapters: [ChapterItem], commentsToken: String?)? = try? InnerTubeService.shared.fetchWatchNext(videoId: video.id)
-        async let sbTask = fetchSponsorSegmentsIfEnabled(videoId: video.id, enabled: settings.sponsorBlockEnabled)
-        async let rydTask = fetchVotesIfEnabled(videoId: video.id, enabled: settings.returnYouTubeDislikeEnabled)
+        let wantsAudioOnly = audioOnly || settings.preferredQuality == .audioOnly
 
         do {
-            let resolution = try await streamTask
-            guard currentLoadToken == token else { return }
+            let resolution = try await InnerTubeService.shared.resolveStreams(
+                videoId: video.id,
+                preferHLS: settings.preferHLS,
+                audioOnly: wantsAudioOnly
+            )
+            guard currentLoadToken == token, !Task.isCancelled else { return }
 
             currentResolution = resolution
             var updatedVideo = video
@@ -627,20 +661,15 @@ final class GlowPlayerManager: ObservableObject {
             isLiveStream = resolution.isLive || (video.isLive && !video.isMusic)
             duration = Double(updatedVideo.durationSeconds)
 
-            let picked: StreamOption?
             let preferredCap = settings.preferredQuality
             activeQualityCap = preferredCap
-            if audioOnly || preferredCap == .audioOnly {
-                picked = Self.pickAudioOption(from: resolution.audioOptions, quality: musicAudioQuality)
-                    ?? resolution.videoOptions.first
-            } else if let hls = resolution.videoOptions.first(where: { $0.isHLS }), settings.preferHLS || isLiveStream {
-                picked = hls
-            } else if preferredCap != .auto,
-                      let matchedMP4 = resolution.videoOptions.first(where: { !$0.isHLS && $0.height <= preferredCap.maxHeight }) {
-                picked = matchedMP4
-            } else {
-                picked = resolution.videoOptions.first ?? resolution.audioOptions.first
-            }
+            let picked = pickStreamOption(
+                from: resolution,
+                audioOnly: audioOnly,
+                cap: preferredCap,
+                preferHLS: settings.preferHLS,
+                isLive: isLiveStream
+            )
 
             guard let option = picked, let streamURL = option.parsedURL else {
                 errorMessage = "No AVPlayer-compatible stream found for this item."
@@ -648,6 +677,7 @@ final class GlowPlayerManager: ObservableObject {
                 return
             }
 
+            triedStreamOptionIDs.insert(option.id)
             selectedQuality = option
             let resume = resolveResumeBehavior(for: video.id, isLive: isLiveStream, startFromBeginning: startFromBeginning)
             startAsset(url: streamURL, userAgent: option.userAgent, resumeSeconds: resume, qualityCap: preferredCap, token: token)
@@ -657,26 +687,37 @@ final class GlowPlayerManager: ObservableObject {
                 LocalStore.shared.recordHistory(video: updatedVideo, positionSeconds: resume, durationSeconds: duration)
             }
 
-            // Fetch auxiliary metadata cleanly
-            if let next = await nextTask, currentLoadToken == token {
-                relatedVideos = next.related
-                chapters = next.chapters
-                commentsToken = next.commentsToken
-            }
-            let sb = await sbTask
-            if currentLoadToken == token {
-                sponsorSegments = sb
-            }
-            let votes = await rydTask
-            if currentLoadToken == token {
-                voteCounts = votes
-            }
+            // Load auxiliary metadata, SponsorBlock, RYD, and lyrics after AVPlayer starts.
+            auxiliaryTask = Task { [weak self] in
+                guard let self else { return }
+                async let nextTask: (related: [VideoItem], chapters: [ChapterItem], commentsToken: String?)? = try? InnerTubeService.shared.fetchWatchNext(videoId: video.id)
+                async let sbTask = self.fetchSponsorSegmentsIfEnabled(videoId: video.id, enabled: settings.sponsorBlockEnabled)
+                async let rydTask = self.fetchVotesIfEnabled(videoId: video.id, enabled: settings.returnYouTubeDislikeEnabled && !wantsAudioOnly)
+                if audioOnly || video.isMusic {
+                    async let lyricsLoad: Void = self.fetchLyricsForCurrent()
+                    _ = await lyricsLoad
+                }
 
-            if audioOnly || video.isMusic {
-                await fetchLyricsForCurrent()
+                let sb = await sbTask
+                if self.currentLoadToken == token, !Task.isCancelled {
+                    self.sponsorSegments = sb
+                    if self.isPlaying && !self.isLoading {
+                        self.evaluateSponsorBlock(at: self.currentTime)
+                    }
+                }
+                if let next = await nextTask, self.currentLoadToken == token, !Task.isCancelled {
+                    self.relatedVideos = next.related
+                    self.chapters = next.chapters
+                    self.commentsToken = next.commentsToken
+                }
+                let votes = await rydTask
+                if self.currentLoadToken == token, !Task.isCancelled {
+                    self.voteCounts = votes
+                }
+                self.prefetchNextMusicTrackIfNeeded(token: token)
             }
         } catch {
-            guard currentLoadToken == token else { return }
+            guard currentLoadToken == token, !Task.isCancelled else { return }
             let nsErr = error as NSError
             let lower = error.localizedDescription.lowercased()
             let isAgeOrBlocked = nsErr.code == -4
@@ -693,14 +734,19 @@ final class GlowPlayerManager: ObservableObject {
                     errorMessage = nil
                     isLoading = false
                     isPlaying = true
-                    if let next = await nextTask, currentLoadToken == token {
-                        relatedVideos = next.related
-                        chapters = next.chapters
-                        commentsToken = next.commentsToken
-                    }
-                    let sb = await sbTask
-                    if currentLoadToken == token {
-                        sponsorSegments = sb
+                    auxiliaryTask = Task { [weak self] in
+                        guard let self else { return }
+                        async let nextTask: (related: [VideoItem], chapters: [ChapterItem], commentsToken: String?)? = try? InnerTubeService.shared.fetchWatchNext(videoId: video.id)
+                        async let sbTask = self.fetchSponsorSegmentsIfEnabled(videoId: video.id, enabled: settings.sponsorBlockEnabled)
+                        if let next = await nextTask, self.currentLoadToken == token, !Task.isCancelled {
+                            self.relatedVideos = next.related
+                            self.chapters = next.chapters
+                            self.commentsToken = next.commentsToken
+                        }
+                        let sb = await sbTask
+                        if self.currentLoadToken == token, !Task.isCancelled {
+                            self.sponsorSegments = sb
+                        }
                     }
                     return
                 }
@@ -730,6 +776,43 @@ final class GlowPlayerManager: ObservableObject {
         return await ReturnYouTubeDislikeService.shared.fetchVotes(videoId: videoId)
     }
 
+    private func pickStreamOption(
+        from resolution: StreamResolution,
+        audioOnly: Bool,
+        cap: VideoQualityCap,
+        preferHLS: Bool,
+        isLive: Bool,
+        excluding optionIDs: Set<String> = []
+    ) -> StreamOption? {
+        let availableVideo = resolution.videoOptions.filter { !optionIDs.contains($0.id) }
+        let availableAudio = resolution.audioOptions.filter { !optionIDs.contains($0.id) }
+        if audioOnly || cap == .audioOnly {
+            return Self.pickAudioOption(from: availableAudio, quality: musicAudioQuality)
+                ?? availableVideo.first
+        }
+        if let hls = availableVideo.first(where: { $0.isHLS }), preferHLS || isLive {
+            return hls
+        }
+        if cap != .auto,
+           let matchedMP4 = availableVideo.first(where: { !$0.isHLS && $0.height <= cap.maxHeight }) {
+            return matchedMP4
+        }
+        return availableVideo.first ?? availableAudio.first
+    }
+
+    private func prefetchNextMusicTrackIfNeeded(token: UUID) {
+        guard isAudioMode,
+              currentLoadToken == token,
+              queue.indices.contains(queueIndex + 1) else { return }
+        let nextTrack = queue[queueIndex + 1]
+        guard nextTrack.isMusic, !nextTrack.isLive, !nextTrack.isShort,
+              LocalStore.shared.download(for: nextTrack.id) == nil else { return }
+        let preferHLS = LocalStore.shared.settings.preferHLS
+        Task.detached(priority: .utility) {
+            await InnerTubeService.shared.prefetchStreams([nextTrack.id], preferHLS: preferHLS, audioOnly: true)
+        }
+    }
+
     private func startAsset(
         url: URL,
         userAgent: String?,
@@ -754,8 +837,37 @@ final class GlowPlayerManager: ObservableObject {
         }
         let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 0
+        if url.isFileURL || isLiveStream {
+            item.preferredForwardBufferDuration = 0
+        } else if isAudioMode || qualityCap == .audioOnly {
+            item.preferredForwardBufferDuration = 12
+        } else {
+            item.preferredForwardBufferDuration = 10
+        }
         applyQualityCap(qualityCap, to: item)
+
+        let knownDuration = duration
+        let didPreSeek = !isLiveStream && ((token == nil && resumeSeconds > 0) || (resumeSeconds > 5 && (knownDuration <= 0 || resumeSeconds < knownDuration - 5)))
+        if didPreSeek {
+            let target = CMTime(seconds: resumeSeconds, preferredTimescale: 600)
+            let seekToken = UUID()
+            activeSeekToken = seekToken
+            activeSeekTarget = resumeSeconds
+            currentTime = resumeSeconds
+            item.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                Task { @MainActor in
+                    guard let self, self.activeSeekToken == seekToken else { return }
+                    self.activeSeekTarget = nil
+                    if finished, let currentItem = self.player.currentItem {
+                        let actual = currentItem.currentTime().seconds
+                        if actual.isFinite && actual >= 0 {
+                            self.currentTime = actual
+                        }
+                        self.updateNowPlayingPlaybackState()
+                    }
+                }
+            }
+        }
 
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
             Task { @MainActor in
@@ -772,22 +884,42 @@ final class GlowPlayerManager: ObservableObject {
                         self.updateLiveWindow(observedItem)
                     } else {
                         self.refreshDuration(observedItem)
-                        if (token == nil && resumeSeconds > 0) || (resumeSeconds > 5 && resumeSeconds < self.duration - 5) {
-                            self.seek(to: resumeSeconds)
+                        let shouldResumeSeek = (token == nil && resumeSeconds > 0)
+                            || (resumeSeconds > 5 && (self.duration <= 0 || resumeSeconds < self.duration - 5))
+                        if shouldResumeSeek {
+                            let curPos = observedItem.currentTime().seconds
+                            let needsFallbackSeek = !didPreSeek
+                                || (self.activeSeekTarget == nil && (!curPos.isFinite || abs(curPos - resumeSeconds) > 2.0))
+                            if needsFallbackSeek {
+                                self.seek(to: resumeSeconds)
+                            }
                         }
                     }
-                    if self.isPlaying { self.player.rate = Float(self.playbackSpeed) }
+                    if self.isPlaying {
+                        self.player.play()
+                        if self.playbackSpeed != 1.0 {
+                            self.player.rate = Float(self.playbackSpeed)
+                        }
+                    }
                     self.updateNowPlayingPlaybackState()
-                    Task { @MainActor in
-                        await self.refreshAvailableAudioTracks(for: observedItem)
-                        await self.refreshAvailableCaptionTracks(for: observedItem)
+                    let shouldCheckAudioTracks = !self.isAudioMode || (self.selectedQuality?.isHLS == true)
+                    let shouldCheckCaptions = !self.isAudioMode && (self.selectedQuality?.isHLS == true)
+                    if shouldCheckAudioTracks || shouldCheckCaptions {
+                        Task { @MainActor in
+                            if shouldCheckAudioTracks {
+                                await self.refreshAvailableAudioTracks(for: observedItem)
+                            }
+                            if shouldCheckCaptions {
+                                await self.refreshAvailableCaptionTracks(for: observedItem)
+                            }
+                        }
                     }
                 } else if observedItem.status == .failed {
                     guard self.currentLoadToken == loadToken else { return }
                     if !url.isFileURL,
-                       !self.hasRetriedCurrentStream,
+                       self.streamRetryCount < 2,
                        let video = self.currentVideo {
-                        self.hasRetriedCurrentStream = true
+                        self.streamRetryCount += 1
                         let resumeAt = max(resumeSeconds, self.currentTime)
                         self.showToast("Reconnecting stream…")
                         Task { @MainActor in
@@ -817,32 +949,76 @@ final class GlowPlayerManager: ObservableObject {
             }
         }
         isPlaying = autoplay
-        player.rate = autoplay ? Float(playbackSpeed) : 0
+        if autoplay {
+            player.play()
+            if playbackSpeed != 1.0 {
+                player.rate = Float(playbackSpeed)
+            }
+        } else {
+            player.pause()
+        }
     }
 
     private func retryCurrentStream(video: VideoItem, resumeSeconds: Double, token: UUID) async {
         guard currentLoadToken == token else { return }
+        if let failedOption = selectedQuality {
+            triedStreamOptionIDs.insert(failedOption.id)
+            failedClientNames.insert(failedOption.clientName)
+        }
         let settings = LocalStore.shared.settings
+
+        // Try an untried fallback option from the already-resolved response first (0 network round-trips).
+        if let existingResolution = currentResolution,
+           let localFallback = pickStreamOption(
+               from: existingResolution,
+               audioOnly: isAudioMode,
+               cap: activeQualityCap,
+               preferHLS: settings.preferHLS,
+               isLive: isLiveStream,
+               excluding: triedStreamOptionIDs
+           ),
+           let fallbackURL = localFallback.parsedURL {
+            triedStreamOptionIDs.insert(localFallback.id)
+            selectedQuality = localFallback
+            startAsset(url: fallbackURL, userAgent: localFallback.userAgent, resumeSeconds: resumeSeconds, qualityCap: activeQualityCap, token: token)
+            return
+        }
+
         do {
-            let resolution = try await InnerTubeService.shared.resolveStreams(videoId: video.id, preferHLS: settings.preferHLS)
-            guard currentLoadToken == token else { return }
+            let wantsAudioOnly = isAudioMode || activeQualityCap == .audioOnly
+            let resolution = try await InnerTubeService.shared.resolveStreams(
+                videoId: video.id,
+                preferHLS: settings.preferHLS,
+                audioOnly: wantsAudioOnly,
+                bypassCache: true,
+                excludingClients: failedClientNames
+            )
+            guard currentLoadToken == token, !Task.isCancelled else { return }
             currentResolution = resolution
-            let picked: StreamOption?
-            if isAudioMode || activeQualityCap == .audioOnly {
-                picked = Self.pickAudioOption(from: resolution.audioOptions, quality: musicAudioQuality)
-                    ?? resolution.videoOptions.first
-            } else {
-                picked = resolution.videoOptions.first ?? resolution.audioOptions.first
-            }
+            let picked = pickStreamOption(
+                from: resolution,
+                audioOnly: isAudioMode,
+                cap: activeQualityCap,
+                preferHLS: settings.preferHLS,
+                isLive: isLiveStream,
+                excluding: triedStreamOptionIDs
+            ) ?? pickStreamOption(
+                from: resolution,
+                audioOnly: isAudioMode,
+                cap: activeQualityCap,
+                preferHLS: settings.preferHLS,
+                isLive: isLiveStream
+            )
             guard let option = picked, let streamURL = option.parsedURL else {
                 errorMessage = "Playback failed after retry."
                 isPlaying = false
                 return
             }
+            triedStreamOptionIDs.insert(option.id)
             selectedQuality = option
             startAsset(url: streamURL, userAgent: option.userAgent, resumeSeconds: resumeSeconds, qualityCap: activeQualityCap, token: token)
         } catch {
-            guard currentLoadToken == token else { return }
+            guard currentLoadToken == token, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
             isPlaying = false
         }
@@ -850,8 +1026,8 @@ final class GlowPlayerManager: ObservableObject {
 
     private func applyQualityCap(_ cap: VideoQualityCap, to item: AVPlayerItem) {
         if #available(iOS 15.0, *) {
-            // Never start HLS on the lowest/first playlist rung (e.g. 240p/360p).
-            item.startsOnFirstEligibleVariant = false
+            // Start HLS immediately on the first eligible variant and let ABR ramp up smoothly.
+            item.startsOnFirstEligibleVariant = true
         }
         if cap == .auto {
             // 0 = uncapped native ABR across both Wi-Fi and 5G/cellular.
@@ -1412,7 +1588,11 @@ final class GlowPlayerManager: ObservableObject {
         let item = queue[index]
         if item.isMusic != currentVideo?.isMusic { isAudioMode = item.isMusic }
         let audioOnly = isAudioMode
-        Task { await loadAndStart(video: item, audioOnly: audioOnly) }
+        loadTask?.cancel()
+        auxiliaryTask?.cancel()
+        loadTask = Task { [weak self] in
+            await self?.loadAndStart(video: item, audioOnly: audioOnly)
+        }
     }
 
     private func extendMusicQueue() {
@@ -1495,6 +1675,10 @@ final class GlowPlayerManager: ObservableObject {
     }
 
     func stop() {
+        loadTask?.cancel()
+        loadTask = nil
+        auxiliaryTask?.cancel()
+        auxiliaryTask = nil
         radioTask?.cancel()
         waitingForRadio = false
         crossfade.cancel()
@@ -1545,9 +1729,11 @@ final class GlowPlayerManager: ObservableObject {
 
     func loadCommentsIfNeeded() async {
         guard comments.isEmpty, let token = commentsToken, !isLoadingComments else { return }
+        let loadToken = currentLoadToken
         isLoadingComments = true
-        defer { isLoadingComments = false }
-        if let fetched = try? await InnerTubeService.shared.fetchComments(token: token) {
+        defer { if currentLoadToken == loadToken { isLoadingComments = false } }
+        if let fetched = try? await InnerTubeService.shared.fetchComments(token: token),
+           currentLoadToken == loadToken {
             comments = fetched
         }
     }
@@ -1636,7 +1822,7 @@ final class GlowPlayerManager: ObservableObject {
     private func configureTimeObserver() {
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak observed = player] time in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self, self.player === observed, !self.isLoading else { return }
                 let secs = self.player.currentItem?.currentTime().seconds ?? time.seconds
                 guard secs.isFinite else { return }
@@ -1668,7 +1854,9 @@ final class GlowPlayerManager: ObservableObject {
                    let seconds = self.currentResolution?.durationSeconds, seconds > 0,
                    !item.duration.isNumeric, secs >= Double(seconds) {
                     self.player.pause()
-                    await self.finishPlayback(of: item)
+                    Task { @MainActor in
+                        await self.finishPlayback(of: item)
+                    }
                     return
                 }
                 if self.isPlaying, self.currentVideo?.isMusic == true, !self.isLoading, !self.isLiveStream,
@@ -1826,11 +2014,15 @@ final class GlowPlayerManager: ObservableObject {
         }
     }
 
-    private func configureAudioSessionForPlayback(audioOnly: Bool) {
+    private func configureAudioSessionForPlayback(audioOnly: Bool, force: Bool = false) {
         let session = AVAudioSession.sharedInstance()
         let mode: AVAudioSession.Mode = audioOnly ? .default : .moviePlayback
+        if !force && lastAudioSessionMode == mode && session.category == .playback && session.mode == mode {
+            return
+        }
         try? session.setCategory(.playback, mode: mode, options: [])
         try? session.setActive(true)
+        lastAudioSessionMode = mode
     }
 
     private func configureBackgroundPlaybackPolicy(on targetPlayer: AVPlayer) {
@@ -1906,7 +2098,7 @@ final class GlowPlayerManager: ObservableObject {
                 guard !self.isPiPActive else { return }
 
                 if allowBackground && self.wasPlayingBeforeBackground {
-                    self.configureAudioSessionForPlayback(audioOnly: self.isAudioMode)
+                    self.configureAudioSessionForPlayback(audioOnly: self.isAudioMode, force: true)
                     DispatchQueue.main.async { [weak self] in
                         guard let self,
                               UIApplication.shared.applicationState == .background,
@@ -1966,7 +2158,7 @@ final class GlowPlayerManager: ObservableObject {
                        self.wasPlayingBeforeInterruption,
                        canResume,
                        self.player.currentItem != nil {
-                        self.configureAudioSessionForPlayback(audioOnly: self.isAudioMode)
+                        self.configureAudioSessionForPlayback(audioOnly: self.isAudioMode, force: true)
                         self.player.play()
                         self.player.rate = Float(self.playbackSpeed)
                         self.isPlaying = true

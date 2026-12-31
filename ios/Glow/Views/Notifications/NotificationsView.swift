@@ -59,7 +59,10 @@ struct NotificationsView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    if !notifier.isAuthorized {
+                    if let error = notifier.deliveryError {
+                        Text(error).font(.caption).foregroundStyle(.secondary).padding()
+                    }
+                    if !notifier.isAuthorized || !store.settings.subscriptionNotificationsEnabled {
                         HStack(spacing: 12) {
                             Image(systemName: "bell.badge.fill")
                                 .font(.title3)
@@ -72,7 +75,13 @@ struct NotificationsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("Allow") {
+                            Button(notifier.denied ? "Settings" : "Allow") {
+                                if notifier.denied {
+                                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                                        UIApplication.shared.open(url)
+                                    }
+                                    return
+                                }
                                 Task {
                                     let ok = await notifier.requestPermissionAndEnable()
                                     if ok {
@@ -85,6 +94,15 @@ struct NotificationsView: View {
                         .padding(14)
                         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .padding(.horizontal, 14)
+                        .padding(.bottom, 12)
+                    }
+
+                    if notifier.isAuthorized && store.settings.subscriptionNotificationsEnabled {
+                        Button("Send test alert", systemImage: "bell.badge") {
+                            Task { await notifier.sendTestAlert() }
+                        }
+                        .font(.subheadline)
+                        .padding(.horizontal, 16)
                         .padding(.bottom, 12)
                     }
 

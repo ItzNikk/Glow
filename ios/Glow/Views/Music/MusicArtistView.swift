@@ -11,11 +11,14 @@ struct MusicArtistView: View {
 
     @EnvironmentObject private var player: GlowPlayerManager
     @EnvironmentObject private var store: LocalStore
+    @ObservedObject private var tasteStore = MusicTasteStore.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var page: InnerTubeService.MusicArtistPage?
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var expandDescription = false
+    @State private var showTasteEditor = false
 
     private var resolvedInfo: ChannelInfo {
         page?.info ?? ChannelInfo(
@@ -101,6 +104,9 @@ struct MusicArtistView: View {
         .glowProgressiveEdgeBlur([.top, .bottom], enabled: store.settings.progressiveBlurEnabled)
         .navigationTitle(resolvedInfo.name)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(isPresented: $showTasteEditor) {
+            MusicTasteView()
+        }
         .enableInteractivePopGesture()
         .refreshable {
             await loadArtist(force: true)
@@ -139,7 +145,7 @@ struct MusicArtistView: View {
 
             if !info.descriptionText.isEmpty {
                 Button {
-                    withAnimation(.easeOut(duration: 0.16)) {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                         expandDescription.toggle()
                     }
                 } label: {
@@ -200,8 +206,98 @@ struct MusicArtistView: View {
                 }
             }
             .padding(.horizontal)
+
+            if !store.isIncognito {
+                artistTasteControls(info)
+                    .padding(.horizontal)
+            }
         }
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func artistTasteControls(_ info: ChannelInfo) -> some View {
+        let pref = tasteStore.artistPreference(forName: info.name, channelId: info.id)
+        HStack(spacing: 8) {
+            if let pref, pref.isMuted {
+                Button {
+                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                    tasteStore.unmuteArtist(id: pref.id)
+                } label: {
+                    Label("Muted in Taste · Unmute", systemImage: "hand.raised.slash.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .accessibilityHint("Restores \(info.name) to Music recommendations")
+            } else if let pref {
+                Menu {
+                    ForEach([3.0, 6.0, 8.0, 10.0], id: \.self) { level in
+                        Button {
+                            GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                            tasteStore.setArtistWeight(id: pref.id, weight: level)
+                        } label: {
+                            HStack {
+                                Text("Weight \(Int(level))/10")
+                                if Int(pref.weight.rounded()) == Int(level) {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Mute artist", systemImage: "hand.raised.slash") {
+                        tasteStore.muteArtist(
+                            name: info.name,
+                            channelId: info.id,
+                            avatarURL: info.avatarURL
+                        )
+                    }
+                    Button("Remove from taste", systemImage: "trash", role: .destructive) {
+                        tasteStore.removeArtist(id: pref.id)
+                    }
+                    Divider()
+                    Button("All Music Taste", systemImage: "slider.horizontal.3") {
+                        showTasteEditor = true
+                    }
+                } label: {
+                    Label("In Taste · \(Int(pref.weight.rounded()))/10", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .accessibilityLabel("Music taste weight for \(info.name): \(Int(pref.weight.rounded())) out of 10")
+                .accessibilityHint("Adjust boost, mute, or remove \(info.name) from your Music taste")
+            } else {
+                Button {
+                    GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                    tasteStore.addOrBoostArtist(
+                        name: info.name,
+                        channelId: info.id,
+                        avatarURL: info.avatarURL
+                    )
+                } label: {
+                    Label("Boost in Taste", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .accessibilityHint("Boosts \(info.name) in Music shelves and Smart Play")
+
+                Button {
+                    GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                    tasteStore.muteArtist(
+                        name: info.name,
+                        channelId: info.id,
+                        avatarURL: info.avatarURL
+                    )
+                } label: {
+                    Label("Mute", systemImage: "hand.raised.slash")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .accessibilityHint("Hides \(info.name) from Music recommendations")
+            }
+        }
     }
 
     // MARK: - Song Row
@@ -249,6 +345,8 @@ struct MusicArtistView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(isCurrent ? "Currently playing" : "Plays song")
         .contextMenu {
             Button("Play next", systemImage: "text.insert") {
                 player.enqueue([song], playNext: true)
@@ -296,6 +394,13 @@ struct MusicArtistView: View {
             )
             try Task.checkCancellation()
             page = result
+            if !store.isIncognito && !result.info.name.isEmpty {
+                tasteStore.updateArtistMetadata(
+                    forName: result.info.name,
+                    channelId: result.info.id,
+                    avatarURL: result.info.avatarURL
+                )
+            }
             if !result.info.id.isEmpty && store.isSubscribed(result.info.id) {
                 store.updateChannelInfo(result.info)
             }

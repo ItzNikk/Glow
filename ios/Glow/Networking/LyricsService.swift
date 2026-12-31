@@ -5,6 +5,10 @@ actor LyricsService {
     static let shared = LyricsService()
 
     private let maxDurationGapSeconds: Double = 10
+    private let cacheTTL: TimeInterval = 30 * 60
+    private let maxCacheEntries = 150
+    private var cache: [String: (result: LyricsResult?, storedAt: Date)] = [:]
+    private var inFlight: [String: Task<LyricsResult?, Never>] = [:]
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 6
@@ -22,16 +26,41 @@ actor LyricsService {
     func fetchLyrics(title: String, artist: String, durationSeconds: Int) async -> LyricsResult? {
         let cleanedArtist = cleanArtist(artist)
         let cleanedTitle = cleanTitle(title)
+        let key = "\(cleanedArtist.lowercased())|\(cleanedTitle.lowercased())|\(durationSeconds)"
 
-        if let exact = await fetchExact(title: cleanedTitle, artist: cleanedArtist, duration: durationSeconds),
-           let parsed = parseResult(exact) {
-            return parsed
+        if let entry = cache[key], Date().timeIntervalSince(entry.storedAt) < cacheTTL {
+            return entry.result
         }
-        if let searched = await searchBest(title: cleanedTitle, artist: cleanedArtist, duration: durationSeconds),
-           let parsed = parseResult(searched) {
-            return parsed
+        if let existing = inFlight[key] {
+            return await existing.value
         }
-        return nil
+
+        let task = Task<LyricsResult?, Never> {
+            if let exact = await self.fetchExact(title: cleanedTitle, artist: cleanedArtist, duration: durationSeconds),
+               let parsed = self.parseResult(exact) {
+                self.store(result: parsed, for: key)
+                return parsed
+            }
+            if let searched = await self.searchBest(title: cleanedTitle, artist: cleanedArtist, duration: durationSeconds),
+               let parsed = self.parseResult(searched) {
+                self.store(result: parsed, for: key)
+                return parsed
+            }
+            return nil
+        }
+
+        inFlight[key] = task
+        let result = await task.value
+        inFlight[key] = nil
+        return result
+    }
+
+    private func store(result: LyricsResult?, for key: String) {
+        if cache.count >= maxCacheEntries,
+           let oldest = cache.min(by: { $0.value.storedAt < $1.value.storedAt })?.key {
+            cache.removeValue(forKey: oldest)
+        }
+        cache[key] = (result, Date())
     }
 
     private func fetchExact(title: String, artist: String, duration: Int) async -> LrcLibResult? {

@@ -87,6 +87,18 @@ private var glowPopDelegateKey: UInt8 = 0
 private final class GlowPopGestureCoordinator: NSObject, UIGestureRecognizerDelegate {
     weak var navigationController: UINavigationController?
 
+    private func isNativePopRecognizer(_ gestureRecognizer: UIGestureRecognizer, in nav: UINavigationController) -> Bool {
+        if gestureRecognizer === nav.interactivePopGestureRecognizer {
+            return true
+        }
+        if #available(iOS 26.0, *) {
+            if gestureRecognizer === nav.interactiveContentPopGestureRecognizer {
+                return true
+            }
+        }
+        return false
+    }
+
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard let nav = navigationController,
               nav.viewControllers.count > 1,
@@ -96,7 +108,7 @@ private final class GlowPopGestureCoordinator: NSObject, UIGestureRecognizerDele
         if gestureRecognizer !== nav.interactivePopGestureRecognizer,
            let pan = gestureRecognizer as? UIPanGestureRecognizer {
             let velocity = pan.velocity(in: pan.view)
-            guard velocity.x > 0, abs(velocity.x) > abs(velocity.y) * 1.15 else {
+            guard velocity.x > 0, abs(velocity.x) > abs(velocity.y) * 1.05 else {
                 return false
             }
         }
@@ -136,9 +148,18 @@ private final class GlowPopGestureCoordinator: NSObject, UIGestureRecognizerDele
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         guard let nav = navigationController else { return false }
+        guard isNativePopRecognizer(gestureRecognizer, in: nav) else { return false }
+        if otherGestureRecognizer.name == "GlowChannelTabSwipe" {
+            return true
+        }
         if gestureRecognizer === nav.interactivePopGestureRecognizer {
             return otherGestureRecognizer.view is UIScrollView
-                || otherGestureRecognizer.name == "GlowChannelTabSwipe"
+        }
+        // For iOS 26+ full-width predictive content pop, require vertical scroll views
+        // to defer so slightly diagonal back swipes on Home/feeds/detail feel reliable.
+        if let scrollView = otherGestureRecognizer.view as? UIScrollView,
+           scrollView.contentSize.width <= scrollView.bounds.width + 1 || scrollView.contentOffset.x <= 1 {
+            return true
         }
         return false
     }
@@ -192,11 +213,11 @@ private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
             }
             coordinator.navigationController = nav
 
-            let canPop = nav.viewControllers.count > 1
-            nav.interactivePopGestureRecognizer?.isEnabled = canPop
+            // Keep recognizers enabled; `gestureRecognizerShouldBegin` safely gates on viewControllers.count > 1.
+            nav.interactivePopGestureRecognizer?.isEnabled = true
             nav.interactivePopGestureRecognizer?.delegate = coordinator
             if #available(iOS 26.0, *) {
-                nav.interactiveContentPopGestureRecognizer?.isEnabled = canPop
+                nav.interactiveContentPopGestureRecognizer?.isEnabled = true
                 nav.interactiveContentPopGestureRecognizer?.delegate = coordinator
             }
         }

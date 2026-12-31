@@ -45,7 +45,7 @@ final class MusicCrossfade {
                 } else {
                     guard store.download(for: next.id) == nil,
                           let result = try? await InnerTubeService.shared.resolveStreams(
-                            videoId: next.id, preferHLS: store.settings.preferHLS
+                            videoId: next.id, preferHLS: store.settings.preferHLS, audioOnly: true
                           ), !Task.isCancelled, !result.isLive,
                           let option = GlowPlayerManager.pickAudioOption(from: result.audioOptions, quality: quality),
                           let url = option.parsedURL else { return }
