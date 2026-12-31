@@ -33,6 +33,7 @@ struct VideoPlayerView: View {
     @State private var hold2xTask: Task<Void, Never>?
     @State private var speedBeforeHold: Double = 1.0
     @State private var isFullscreen: Bool = false
+    @State private var backOffset: CGFloat = 0
     @State private var dragOffsetY: CGFloat = 0
     @State private var inlinePanelDragOffset: CGFloat = 0
     @State private var didCrossDismissThreshold: Bool = false
@@ -50,8 +51,6 @@ struct VideoPlayerView: View {
             GeometryReader { geo in
                 let isLandscape = geo.size.width > geo.size.height
                 let showFull = isFullscreen || isLandscape
-                let clampedDrag = showFull ? 0 : max(0, dragOffsetY)
-                let dismissProgress = showFull ? 0 : min(1, clampedDrag / max(1, geo.size.height * 0.45))
 
                 VStack(spacing: 0) {
                     videoViewport(isFull: showFull, containerSize: geo.size)
@@ -136,54 +135,8 @@ struct VideoPlayerView: View {
                     }
                 }
                 .background(showFull ? Color.black : Color(.systemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: showFull ? 0 : dismissProgress * 28, style: .continuous))
-                .scaleEffect(showFull ? 1 : (1 - dismissProgress * 0.08))
-                .offset(y: clampedDrag)
-                .shadow(color: Color.black.opacity(dismissProgress > 0.01 ? 0.35 : 0), radius: 20, y: 8)
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 16, coordinateSpace: .local)
-                        .onChanged { value in
-                            guard !showFull, !isScreenLocked, !isScrubbing,
-                                  value.startLocation.x < 32,
-                                  value.translation.width > 8,
-                                  abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
-                            let progressOffset = max(0, value.translation.width * 0.72)
-                            dragOffsetY = progressOffset
-                            let crossed = value.translation.width > 72
-                            if crossed != didCrossDismissThreshold {
-                                didCrossDismissThreshold = crossed
-                                GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                            }
-                        }
-                        .onEnded { value in
-                            guard !showFull, !isScreenLocked, !isScrubbing,
-                                  value.startLocation.x < 32,
-                                  abs(value.translation.width) > abs(value.translation.height) else { return }
-                            didCrossDismissThreshold = false
-                            if value.translation.width > 72 || value.predictedEndTranslation.width > 140 {
-                                GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                                if inlinePanel != .none {
-                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
-                                        inlinePanel = .none
-                                        dragOffsetY = 0
-                                        inlinePanelDragOffset = 0
-                                    }
-                                } else {
-                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.92)) {
-                                        dragOffsetY = geo.size.height * 0.55
-                                    }
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                                        dismiss()
-                                        dragOffsetY = 0
-                                    }
-                                }
-                            } else if dragOffsetY > 0 {
-                                withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
-                                    dragOffsetY = 0
-                                }
-                            }
-                        }
-                )
+                .contentShape(Rectangle())
+                .simultaneousGesture(backGesture(width: geo.size.width, fullscreen: showFull))
                 .animation(.spring(response: 0.24, dampingFraction: 0.90), value: inlinePanel)
                 .onChange(of: inlinePanel) { _, _ in
                     inlinePanelDragOffset = 0
@@ -268,6 +221,35 @@ struct VideoPlayerView: View {
                 }
             }
         }
+        .clipShape(RoundedRectangle(cornerRadius: min(30, max(backOffset, dragOffsetY) / 3), style: .continuous))
+        .scaleEffect(1 - min(0.08, max(backOffset, dragOffsetY) / 3000))
+        .offset(x: backOffset, y: dragOffsetY)
+        .presentationBackground(.clear)
+    }
+
+    private func backGesture(width: CGFloat, fullscreen: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+            .onChanged { value in
+                guard !fullscreen, !isScreenLocked, !isScrubbing, dragOffsetY == 0,
+                      value.translation.width > abs(value.translation.height) * 1.4 else { return }
+                backOffset = min(width, value.translation.width)
+            }
+            .onEnded { value in
+                guard backOffset > 0 else { return }
+                let close = value.translation.width > width * 0.32 || value.predictedEndTranslation.width > width * 0.55
+                if close && inlinePanel == .none {
+                    withAnimation(.easeOut(duration: 0.17)) { backOffset = width } completion: {
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) { player.isVideoSheetPresented = false }
+                    }
+                } else {
+                    withAnimation(.snappy) {
+                        backOffset = 0
+                        if close { inlinePanel = .none }
+                    }
+                }
+            }
     }
 
     // MARK: - Video Viewport with Overlay Controls, Gestures & Thin Red Timeline
@@ -472,41 +454,18 @@ struct VideoPlayerView: View {
             thinRedTimeline
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
-        .gesture(
-            DragGesture(minimumDistance: 16)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 12, coordinateSpace: .global)
                 .onChanged { value in
-                    guard !isFull, !isScreenLocked, !isScrubbing else { return }
-                    let isEdgeBack = value.startLocation.x < 34 && value.translation.width > 0 && abs(value.translation.width) > abs(value.translation.height)
-                    let isSwipeDown = value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width)
-                    if isSwipeDown || isEdgeBack {
-                        let offset = max(0, isSwipeDown ? value.translation.height : value.translation.width * 0.68)
-                        dragOffsetY = offset
-                        let crossed = offset > 70
-                        if crossed != didCrossDismissThreshold {
-                            didCrossDismissThreshold = crossed
-                            GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                        }
-                    }
+                    guard !isFull, !isScreenLocked, !isScrubbing,
+                          value.translation.height > abs(value.translation.width) else { return }
+                    dragOffsetY = value.translation.height
                 }
                 .onEnded { value in
-                    guard !isFull, !isScreenLocked, !isScrubbing else { return }
-                    didCrossDismissThreshold = false
-                    let edgeBackDone = value.startLocation.x < 34 && (value.translation.width > 70 || value.predictedEndTranslation.width > 140)
-                    let swipeDownDone = value.translation.height > 70 || value.predictedEndTranslation.height > 150
-                    if swipeDownDone || edgeBackDone {
-                        GlowHaptics.light(enabled: store.settings.hapticsEnabled)
-                        withAnimation(.spring(response: 0.22, dampingFraction: 0.92)) {
-                            dragOffsetY = containerSize.height * 0.55
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                            dismiss()
-                            dragOffsetY = 0
-                        }
-                    } else {
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
-                            dragOffsetY = 0
-                        }
-                    }
+                    guard dragOffsetY > 0 else { return }
+                    let close = value.translation.height > 80 || value.predictedEndTranslation.height > 180
+                    if close { dismiss() }
+                    withAnimation(.snappy) { dragOffsetY = 0 }
                 }
         )
 
@@ -1233,7 +1192,7 @@ struct VideoPlayerView: View {
             }
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 8)
+                DragGesture(minimumDistance: 8, coordinateSpace: .global)
                     .onChanged { value in
                         let dy = value.translation.height
                         inlinePanelDragOffset = dy >= 0 ? dy : dy * 0.14
@@ -1350,6 +1309,12 @@ struct VideoPlayerView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 28)
             }
+            .scrollBounceBehavior(.always)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y + geometry.contentInsets.top < -54
+            } action: { _, pulled in
+                if pulled { withAnimation(.snappy) { inlinePanel = .none } }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemBackground))
@@ -1409,7 +1374,7 @@ struct VideoPlayerView: View {
             }
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 8)
+                DragGesture(minimumDistance: 8, coordinateSpace: .global)
                     .onChanged { value in
                         let dy = value.translation.height
                         inlinePanelDragOffset = dy >= 0 ? dy : dy * 0.14
@@ -1532,6 +1497,12 @@ struct VideoPlayerView: View {
                         .listRowBackground(Color(.systemBackground))
                     }
                     .listStyle(.plain)
+                    .scrollBounceBehavior(.always)
+                    .onScrollGeometryChange(for: Bool.self) { geometry in
+                        geometry.contentOffset.y + geometry.contentInsets.top < -54
+                    } action: { _, pulled in
+                        if pulled { withAnimation(.snappy) { inlinePanel = .none } }
+                    }
                     .scrollContentBackground(.hidden)
                 }
             }

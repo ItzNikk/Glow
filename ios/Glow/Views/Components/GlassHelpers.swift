@@ -150,7 +150,7 @@ private final class GlowPopGestureCoordinator: NSObject, UIGestureRecognizerDele
         guard let nav = navigationController else { return false }
         guard isNativePopRecognizer(gestureRecognizer, in: nav) else { return false }
         if otherGestureRecognizer.name == "GlowChannelTabSwipe" {
-            return true
+            return gestureRecognizer === nav.interactivePopGestureRecognizer
         }
         if gestureRecognizer === nav.interactivePopGestureRecognizer {
             return otherGestureRecognizer.view is UIScrollView

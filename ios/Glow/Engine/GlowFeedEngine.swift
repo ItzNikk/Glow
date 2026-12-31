@@ -1051,6 +1051,7 @@ final class GlowFeedEngine {
                     subShorts.append(contentsOf: batch.items)
                 } else {
                     tasteShorts.append(contentsOf: batch.items)
+                    if pageIndex == 0 && tasteShorts.count >= 5 { group.cancelAll(); break }
                 }
             }
         }
@@ -1231,6 +1232,8 @@ final class GlowFeedEngine {
             And recent watched titles: \(titles.joined(separator: " | "))
             Output exactly 4 short YouTube search queries (one per line, no numbering, no quotes) that discover fresh related videos matching the viewer's taste while adding variety.
             """
+            await FeedAIActivity.shared.begin()
+            defer { Task { @MainActor in FeedAIActivity.shared.end() } }
             do {
                 let session = LanguageModelSession()
                 let response = try await session.respond(to: prompt)

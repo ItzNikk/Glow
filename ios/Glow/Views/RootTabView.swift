@@ -19,6 +19,7 @@ struct RootTabView: View {
     @StateObject private var shortsController = ShortsFeedController()
     @State private var selectedTab: GlowTab = .home
     @State private var previousTab: GlowTab = .home
+    @ObservedObject private var feedAI = FeedAIActivity.shared
     @State private var homePath: [AppRoute] = []
     @State private var musicPath: [AppRoute] = []
     @State private var youPath: [AppRoute] = []
@@ -43,6 +44,7 @@ struct RootTabView: View {
                     .zIndex(20)
             }
         }
+        .screenGlow(active: feedAI.count > 0)
         .fullScreenCover(isPresented: $player.isVideoSheetPresented) {
             VideoPlayerView()
                 .environmentObject(store)
@@ -74,7 +76,7 @@ struct RootTabView: View {
                     shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
                 }
             }
-            if player.shouldOpenShortsTab || player.pendingShortID != nil {
+            if player.pendingShortID != nil {
                 handlePendingShortOpen()
             }
             if store.settings.faceIDLockEnabled {
@@ -100,15 +102,8 @@ struct RootTabView: View {
                 VideoSurfaceView.PlayerContainerUIView.stopForMusic(player.player)
             }
         }
-        .onChange(of: player.shouldOpenShortsTab) { _, shouldOpen in
-            if shouldOpen {
-                handlePendingShortOpen()
-            }
-        }
-        .onChange(of: player.pendingShortID) { _, newID in
-            if newID != nil {
-                handlePendingShortOpen()
-            }
+        .onChange(of: player.shortOpenRequest) { _, _ in
+            handlePendingShortOpen()
         }
         .onChange(of: player.pendingDeepLinkRoute, initial: true) { _, route in
             guard let route else { return }
@@ -161,11 +156,10 @@ struct RootTabView: View {
     }
 
     private func handlePendingShortOpen() {
-        guard player.shouldOpenShortsTab || player.pendingShortID != nil else { return }
+        guard player.pendingShortID != nil else { return }
         let sourceFrame = player.pendingShortSourceFrame
         let targetShortID = player.pendingShortID
         player.pendingShortSourceFrame = nil
-        player.shouldOpenShortsTab = false
 
         if selectedTab != .shorts {
             previousTab = selectedTab
@@ -176,8 +170,10 @@ struct RootTabView: View {
         shortsOpeningToken = UUID()
 
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
-        if selectedTab != .shorts {
+        if selectedTab == .shorts {
+            shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)
+        } else {
+            // Let the selected tab consume the pending item after the switch.
             selectedTab = .shorts
         }
     }

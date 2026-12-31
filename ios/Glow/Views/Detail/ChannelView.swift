@@ -637,8 +637,9 @@ private struct CompactShortTile: View {
                         }
                         .frame(width: cardGeo.size.width, height: cardGeo.size.height)
                         .clipped()
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.glowScrollSafe)
+                    .buttonStyle(.plain)
                 }
             }
             .clipped()

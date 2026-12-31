@@ -37,13 +37,10 @@ final class ShortsFeedController: ObservableObject {
 
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
-    private var sizeObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var loadToken = UUID()
     private var candidateQueue: [StreamOption] = []
     private var candidateIndex: Int = 0
-    private var currentOptionIsHLS = false
-    private var confirmedVideoTrack = false
     private var videoCheckTask: Task<Void, Never>?
     private var feedTask: Task<Void, Never>?
     private var loadMoreTask: Task<Void, Never>?
@@ -148,6 +145,9 @@ final class ShortsFeedController: ObservableObject {
         for existing in shorts where seen.insert(existing.id).inserted {
             merged.append(existing)
         }
+        feedTask?.cancel()
+        loadMoreTask?.cancel()
+        isLoadingMore = false
         shorts = merged
         activeShortID = targetID
         feedErrorMessage = nil
@@ -172,7 +172,7 @@ final class ShortsFeedController: ObservableObject {
 
         feedTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.isFeedLoading = false }
+            defer { if !Task.isCancelled { self.isFeedLoading = false } }
 
             let fetched = await GlowFeedEngine.shared.fetchPersonalizedShorts(
                 store: store,
@@ -214,7 +214,7 @@ final class ShortsFeedController: ObservableObject {
 
         feedTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.isFeedLoading = false }
+            defer { if !Task.isCancelled { self.isFeedLoading = false } }
 
             let ordered = await GlowFeedEngine.shared.fetchPersonalizedShorts(
                 store: store,
@@ -252,7 +252,7 @@ final class ShortsFeedController: ObservableObject {
 
         loadMoreTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.isLoadingMore = false }
+            defer { if !Task.isCancelled { self.isLoadingMore = false } }
             let more = await GlowFeedEngine.shared.fetchPersonalizedShorts(
                 store: store,
                 neuro: neuro,
@@ -298,7 +298,7 @@ final class ShortsFeedController: ObservableObject {
 
     // MARK: - Playback
 
-    func activateShort(_ short: VideoItem) {
+    func activateShort(_ short: VideoItem, retry: Bool = false) {
         if activeID == short.id && (isVideoLoading || (player.currentItem != nil && playbackErrorMessage == nil)) {
             if !isVideoLoading {
                 player.isMuted = isMuted
@@ -313,10 +313,10 @@ final class ShortsFeedController: ObservableObject {
         activeID = short.id
         isVideoLoading = true
         isVideoReady = false
-        confirmedVideoTrack = false
-        currentOptionIsHLS = false
         playbackErrorMessage = nil
         streamDebugInfo = nil
+        let failedClients = retry ? Set(candidateQueue.map(\.clientName)) : Set<String>()
+        usingFallback = retry
         candidateQueue = []
         candidateIndex = 0
         videoCheckTask?.cancel()
@@ -331,7 +331,9 @@ final class ShortsFeedController: ObservableObject {
                 let res = try await InnerTubeService.shared.resolveStreams(
                     videoId: short.id,
                     preferHLS: true,
-                    isShort: true
+                    isShort: !retry,
+                    bypassCache: retry,
+                    excludingClients: failedClients
                 )
                 guard self.loadToken == token else { return }
 
@@ -372,15 +374,17 @@ final class ShortsFeedController: ObservableObject {
                     self.playbackErrorMessage = "No video stream available"
                     self.isVideoLoading = false
                     self.activeStreamKey = "none"
+                    if !retry { self.activateShort(short, retry: true) }
                     return
                 }
                 self.tryCandidate(at: 0, token: token)
-                self.prefetchUpcomingShorts(after: short.id)
+
             } catch {
                 guard self.loadToken == token else { return }
                 self.isVideoLoading = false
                 self.playbackErrorMessage = "Couldn't load this Short."
                 self.activeStreamKey = "err"
+                if !retry { self.activateShort(short, retry: true) }
             }
         }
     }
@@ -395,12 +399,17 @@ final class ShortsFeedController: ObservableObject {
         }
     }
 
+    private var usingFallback = false
+
     private func tryCandidate(at index: Int, token: UUID) {
         guard loadToken == token else { return }
         guard index < candidateQueue.count else {
             isVideoLoading = false
             isPlaying = false
             playbackErrorMessage = "No playable video track found."
+            if !usingFallback, let short = shorts.first(where: { $0.id == activeID }) {
+                activateShort(short, retry: true)
+            }
             return
         }
         candidateIndex = index
@@ -416,8 +425,6 @@ final class ShortsFeedController: ObservableObject {
         clearItemObservers()
         videoCheckTask?.cancel()
         isVideoReady = false
-        confirmedVideoTrack = false
-        currentOptionIsHLS = option.isHLS
         activeStreamKey = "\(option.clientName)-\(option.isHLS ? "HLS" : "MP4")-\(candidateIndex)"
 
         let options: [String: Any] = [
@@ -432,20 +439,10 @@ final class ShortsFeedController: ObservableObject {
         item.preferredForwardBufferDuration = 0
         applyQualityCap(activeQualityCap, to: item)
 
-        sizeObservation = item.observe(\.presentationSize, options: [.new, .initial]) { [weak self] observed, _ in
-            Task { @MainActor in
-                guard let self, self.loadToken == token else { return }
-                if observed.presentationSize.width > 1 && observed.presentationSize.height > 1 {
-                    self.markVideoReady()
-                }
-            }
-        }
-
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
             Task { @MainActor in
                 guard let self, self.loadToken == token else { return }
-                if p.timeControlStatus == .playing && self.confirmedVideoTrack {
-                    self.isVideoLoading = false
+                if p.timeControlStatus == .playing {
                     self.isPlaying = true
                 }
             }
@@ -454,28 +451,10 @@ final class ShortsFeedController: ObservableObject {
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
             Task { @MainActor in
                 guard let self, self.loadToken == token else { return }
+                guard self.player.currentItem === observed else { return }
                 if observed.status == .readyToPlay {
-                    let videoTracks = (try? await observed.asset.loadTracks(withMediaType: .video)) ?? []
-                    guard self.loadToken == token else { return }
-
-                    // For progressive MP4, empty video tracks means audio-only: skip immediately.
-                    if videoTracks.isEmpty && !option.isHLS {
-                        self.tryCandidate(at: self.candidateIndex + 1, token: token)
-                        return
-                    }
-                    if !videoTracks.isEmpty {
-                        self.confirmedVideoTrack = true
-                    }
-
-                    self.isVideoLoading = false
                     self.playbackErrorMessage = nil
-                    if observed.presentationSize.width > 1 && observed.presentationSize.height > 1 {
-                        self.markVideoReady()
-                    }
-                    self.player.isMuted = self.isMuted
-                    self.player.play()
-                    self.isPlaying = true
-
+                    // The layer's readyForDisplay callback is the first-frame signal.
                     // Prefer creator's Original audio track over auto-dubbed/translated tracks on HLS Shorts.
                     if option.isHLS,
                        let group = try? await observed.asset.loadMediaSelectionGroup(for: .audible),
@@ -485,22 +464,6 @@ final class ShortsFeedController: ObservableObject {
                         }
                     }
 
-                    // Safety net: if no frame renders within 3.2s, try the next client/format automatically.
-                    self.videoCheckTask?.cancel()
-                    self.videoCheckTask = Task { [weak self] in
-                        try? await Task.sleep(nanoseconds: 3_200_000_000)
-                        guard let self, !Task.isCancelled, self.loadToken == token else { return }
-                        if !self.isVideoReady {
-                            if self.candidateIndex + 1 < self.candidateQueue.count {
-                                self.tryCandidate(at: self.candidateIndex + 1, token: token)
-                            } else if self.confirmedVideoTrack {
-                                // Video track exists and is playing; reveal the layer anyway.
-                                self.markVideoReady()
-                            } else {
-                                self.streamDebugInfo = "No video frame (\(option.clientName) • \(option.isHLS ? "HLS" : "MP4"))"
-                            }
-                        }
-                    }
                 } else if observed.status == .failed {
                     self.tryCandidate(at: self.candidateIndex + 1, token: token)
                 }
@@ -509,12 +472,19 @@ final class ShortsFeedController: ObservableObject {
 
         player.replaceCurrentItem(with: item)
         player.isMuted = isMuted
-        player.play()
+        player.playImmediately(atRate: 1)
+        videoCheckTask = Task { [weak self, weak item] in
+            do { try await Task.sleep(for: .seconds(7)) } catch { return }
+            guard let self, let item, self.loadToken == token, self.player.currentItem === item,
+                  !self.isVideoReady else { return }
+            self.tryCandidate(at: self.candidateIndex + 1, token: token)
+        }
     }
 
     func markVideoReady() {
         if !isVideoReady {
             isVideoReady = true
+            if let activeID { prefetchUpcomingShorts(after: activeID) }
             isVideoLoading = false
             streamDebugInfo = nil
         }
@@ -577,6 +547,8 @@ final class ShortsFeedController: ObservableObject {
             return
         }
         isTabActive = false
+        feedTask?.cancel()
+        isFeedLoading = false
         loadToken = UUID()
         videoCheckTask?.cancel()
         videoCheckTask = nil
@@ -587,7 +559,6 @@ final class ShortsFeedController: ObservableObject {
         isPlaying = false
         isVideoLoading = false
         isVideoReady = false
-        confirmedVideoTrack = false
         isImmersiveFullscreen = false
     }
 
@@ -606,8 +577,6 @@ final class ShortsFeedController: ObservableObject {
     private func clearItemObservers() {
         statusObservation?.invalidate()
         statusObservation = nil
-        sizeObservation?.invalidate()
-        sizeObservation = nil
         timeControlObservation?.invalidate()
         timeControlObservation = nil
     }
@@ -1280,7 +1249,7 @@ struct ShortsView: View {
                     onToggleFullscreen: { controller.isImmersiveFullscreen.toggle() },
                     onSetQualityCap: { cap in controller.setQualityCap(cap) },
                     onTogglePiP: { togglePiP = true },
-                    onRetry: { controller.activateShort(item) },
+                    onRetry: { controller.activateShort(item, retry: true) },
                     onPause: { controller.pause() },
                     onDismissShort: { controller.dismissAndAdvance(from: item.id) }
                 )
@@ -1800,7 +1769,7 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
         }
         if !isVideoReady && uiView.playerLayer.isReadyForDisplay {
             DispatchQueue.main.async {
-                uiView.onReadyForDisplay()
+                if uiView.playerLayer.isReadyForDisplay { uiView.onReadyForDisplay() }
             }
         }
     }
@@ -1870,7 +1839,8 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
             readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new, .initial]) { [weak self] layer, _ in
                 if layer.isReadyForDisplay {
                     DispatchQueue.main.async {
-                        self?.onReadyForDisplay()
+                        guard let self, self.playerLayer.isReadyForDisplay else { return }
+                        self.onReadyForDisplay()
                     }
                 }
             }

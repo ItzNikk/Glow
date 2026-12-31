@@ -51,7 +51,8 @@ private struct IntelligenceBorder: View {
         let animate = (screen || phase == .active) && !reduceMotion && !lowPower
         TimelineView(.animation(minimumInterval: 1.0 / 15, paused: !animate)) { context in
             let time = context.date.timeIntervalSinceReferenceDate
-            let angle = animate ? time.truncatingRemainder(dividingBy: 9) * 40 : 0
+            let period = screen ? 3.0 : 9.0
+            let angle = animate ? time.truncatingRemainder(dividingBy: period) * 360 / period : 0
             let gradient = AngularGradient(
                 colors: [.purple, .pink, .orange, .pink, .indigo, .cyan, .purple],
                 center: .center, angle: .degrees(angle)
@@ -59,9 +60,9 @@ private struct IntelligenceBorder: View {
             let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
             ZStack {
                 if animate {
-                    shape.strokeBorder(gradient, lineWidth: screen ? 13 : 3).blur(radius: screen ? 12 : 4)
+                    shape.strokeBorder(gradient, lineWidth: screen ? 20 : 3).blur(radius: screen ? 12 : 4)
                 }
-                shape.strokeBorder(gradient, lineWidth: screen ? 4 : 1.5)
+                shape.strokeBorder(gradient, lineWidth: screen ? 6 : 1.5)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
@@ -92,39 +93,50 @@ private struct ActiveScreenGlow: ViewModifier {
     }
 }
 
-// Attach to the presenting window so a partial-height sheet lights the entire display.
+// Present above sheets without taking keyboard focus or intercepting touches.
 private struct ScreenGlowAnchor: UIViewRepresentable {
     func makeUIView(context: Context) -> Anchor { Anchor() }
     func updateUIView(_ view: Anchor, context: Context) {}
     static func dismantleUIView(_ view: Anchor, coordinator: ()) { view.detach() }
 
     final class Anchor: UIView {
-        private var host: UIViewController?
+        private var glowWindow: UIWindow?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             detach()
-            guard let window else { return }
-            let border = IntelligenceBorder(radius: window.safeAreaInsets.bottom > 0 ? 52 : 12, screen: true)
-                .ignoresSafeArea().accessibilityHidden(true)
-            let controller = UIHostingController(rootView: border)
-            host = controller
-            let overlay = controller.view!
+            guard let window, let scene = window.windowScene else { return }
+            let overlay = UIWindow(windowScene: scene)
+            overlay.frame = window.frame
+            overlay.windowLevel = UIWindow.Level(rawValue: window.windowLevel.rawValue + 1)
             overlay.backgroundColor = .clear
             overlay.isUserInteractionEnabled = false
-            overlay.frame = window.bounds
-            overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            overlay.accessibilityElementsHidden = true
+            let border = IntelligenceBorder(radius: window.safeAreaInsets.bottom > 0 ? 48 : 12, screen: true)
+                .ignoresSafeArea()
+            let controller = UIHostingController(rootView: border)
+            controller.view.backgroundColor = .clear
+            overlay.rootViewController = controller
+            glowWindow = overlay
             overlay.alpha = 0
-            window.addSubview(overlay)
-            UIView.animate(withDuration: 0.25) { overlay.alpha = 1 }
+            overlay.isHidden = false
+            UIView.animate(withDuration: 0.2) { overlay.alpha = 1 }
         }
 
         func detach() {
-            guard let controller = host else { return }
-            host = nil
-            UIView.animate(withDuration: 0.2, animations: {
-                controller.view.alpha = 0
-            }, completion: { _ in controller.view.removeFromSuperview() })
+            guard let overlay = glowWindow else { return }
+            glowWindow = nil
+            UIView.animate(withDuration: 0.18, animations: {
+                overlay.alpha = 0
+            }, completion: { _ in overlay.isHidden = true })
         }
     }
+}
+
+@MainActor
+final class FeedAIActivity: ObservableObject {
+    static let shared = FeedAIActivity()
+    @Published private(set) var count = 0
+    func begin() { count += 1 }
+    func end() { count = max(0, count - 1) }
 }

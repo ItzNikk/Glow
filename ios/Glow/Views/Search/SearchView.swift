@@ -1139,6 +1139,7 @@ private struct SearchShortTile: View {
                 }
                 .frame(width: cardGeo.size.width, height: cardGeo.size.height)
                 .clipped()
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }

@@ -507,6 +507,7 @@ struct HomeView: View {
                                 }
                                 .frame(width: cardGeo.size.width, height: cardGeo.size.height)
                                 .clipped()
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -974,6 +975,13 @@ struct HomeView: View {
         guard start < videos.count else { return }
         let end = min(videos.count, start + 6)
         let slice = videos[start..<end]
+        if start == 0, !ProcessInfo.processInfo.isLowPowerModeEnabled,
+           let first = slice.first(where: { !$0.isShort && !$0.isMusic }) {
+            let preferHLS = store.settings.preferHLS
+            Task(priority: .utility) {
+                await InnerTubeService.shared.prefetchStreams([first.id], preferHLS: preferHLS)
+            }
+        }
         let thumbURLs = slice.compactMap(\.highResThumbnailURL)
         let avatarURLs = slice.compactMap { video -> URL? in
             let raw = store.resolvedChannelAvatar(channelId: video.channelId, current: video.channelAvatarURL)

@@ -149,7 +149,7 @@ final class GlowPlayerManager: ObservableObject {
     @Published var pendingShortID: String?
     @Published var pendingShortQueue: [VideoItem] = []
     @Published var pendingShortSourceFrame: CGRect? = nil
-    @Published var shouldOpenShortsTab: Bool = false
+    @Published private(set) var shortOpenRequest = UUID()
     @Published var cachedHomeShorts: [VideoItem] = []
 
     @Published var sleepTimerRemaining: Int? = nil
@@ -383,7 +383,7 @@ final class GlowPlayerManager: ObservableObject {
         pendingShortQueue = ordered
         pendingShortID = copy.id
         pendingShortSourceFrame = sourceFrame
-        shouldOpenShortsTab = true
+        shortOpenRequest = UUID()
     }
 
     func playMusic(_ track: VideoItem, inQueue tracks: [VideoItem]) {
@@ -950,10 +950,7 @@ final class GlowPlayerManager: ObservableObject {
         }
         isPlaying = autoplay
         if autoplay {
-            player.play()
-            if playbackSpeed != 1.0 {
-                player.rate = Float(playbackSpeed)
-            }
+            player.playImmediately(atRate: Float(playbackSpeed))
         } else {
             player.pause()
         }

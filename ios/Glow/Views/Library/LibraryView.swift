@@ -60,6 +60,7 @@ struct LibraryView: View {
             .glowProgressiveEdgeBlur(.top, enabled: store.settings.progressiveBlurEnabled)
         }
         .toolbar(.hidden, for: .navigationBar)
+        .enableInteractivePopGesture()
         .sheet(isPresented: $showProfileSwitcher) {
             ProfileSwitcherSheet()
                 .environmentObject(store)

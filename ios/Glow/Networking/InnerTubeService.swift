@@ -440,7 +440,7 @@ actor InnerTubeService {
     ]
 
     func fetchShortsFeed(query: String = "trending shorts", rotatePool: Bool = false) async throws -> [VideoItem] {
-        let _ = await ensureVisitorData()
+        warmVisitorDataIfNeeded()
         let gl = localeGL
         let hl = localeHL
         let vd = visitorData
@@ -488,6 +488,7 @@ actor InnerTubeService {
                 for item in batch where item.id.count == 11 && seen.insert(item.id).inserted {
                     collected.append(item)
                 }
+                if collected.count >= 6 { group.cancelAll(); break }
             }
         }
 
@@ -1230,16 +1231,12 @@ actor InnerTubeService {
     }
 
     func prefetchShortStreams(_ videoIds: [String]) async {
-        let targets = videoIds.prefix(3).filter { id in
+        let targets = videoIds.prefix(1).filter { id in
             id.count == 11 && cachedShortStream(videoId: id) == nil && inFlightShortResolves[id] == nil
         }
         guard !targets.isEmpty else { return }
-        await withTaskGroup(of: Void.self) { group in
-            for id in targets {
-                group.addTask {
-                    _ = try? await self.resolveStreams(videoId: id, preferHLS: true, isShort: true)
-                }
-            }
+        for id in targets {
+            _ = try? await resolveStreams(videoId: id, preferHLS: true, isShort: true)
         }
     }
 
@@ -1476,9 +1473,7 @@ actor InnerTubeService {
                         for opt in res.audioOptions where !existingA.contains(opt.id) {
                             mergedAudioOptions.append(opt)
                         }
-                        let hasHLS = mergedVideoOptions.contains(where: \.isHLS)
-                        let hasMP4 = mergedVideoOptions.contains(where: { !$0.isHLS })
-                        if hasHLS && hasMP4 {
+                        if mergedVideoOptions.contains(where: { !$0.isAudioOnly && $0.parsedURL != nil }) {
                             group.cancelAll()
                             break
                         }
@@ -1715,8 +1710,8 @@ actor InnerTubeService {
             ]
         } else if preferHLS {
             waves = [
-                [.visionOS, .iPadOS, .iOS],
-                [.androidVR165, .androidMobile, .visionOS106]
+                [.visionOS, .iPadOS, .iOS, .androidMobile],
+                [.androidVR165, .visionOS106]
             ]
         } else {
             waves = [
@@ -1725,23 +1720,15 @@ actor InnerTubeService {
             ]
         }
 
-        func isIdeal(_ res: StreamResolution, waveIndex: Int) -> Bool {
-            if audioOnly {
-                return !res.audioOptions.isEmpty
-            }
-            if preferHLS {
-                if waveIndex == 0 {
-                    return res.videoOptions.contains(where: \.isHLS)
-                }
-                return !res.videoOptions.isEmpty
-            }
-            return res.videoOptions.contains(where: { !$0.isHLS })
+        func isIdeal(_ res: StreamResolution) -> Bool {
+            if audioOnly { return !res.audioOptions.isEmpty }
+            return res.videoOptions.contains { !$0.isAudioOnly && $0.parsedURL != nil }
         }
 
         var bestFallback: StreamResolution?
         var lastError: Error?
 
-        for (waveIndex, rawWave) in waves.enumerated() {
+        for rawWave in waves {
             let wave = rawWave.filter { !excludingClients.contains($0.clientName) }
             guard !wave.isEmpty else { continue }
             try Task.checkCancellation()
@@ -1782,7 +1769,7 @@ actor InnerTubeService {
 
                 for await (res, err) in group {
                     if let res {
-                        if isIdeal(res, waveIndex: waveIndex) {
+                        if isIdeal(res) {
                             matched = res
                             group.cancelAll()
                             break
