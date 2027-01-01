@@ -33,8 +33,8 @@ final class MusicTasteStore: ObservableObject {
 
     static let minWeight: Double = 1.0
     static let maxWeight: Double = 10.0
-    static let defaultArtistWeight: Double = 7.0
-    static let defaultLanguageWeight: Double = 7.0
+    nonisolated static let defaultArtistWeight: Double = 7.0
+    nonisolated static let defaultLanguageWeight: Double = 7.0
 
     @Published private(set) var artists: [MusicArtistPreference] = []
     @Published private(set) var languages: [MusicLanguagePreference] = []

@@ -53,12 +53,13 @@ final class ShortsFeedController: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] notification in
-            guard let self,
-                  let endedItem = notification.object as? AVPlayerItem,
-                  endedItem === self.player.currentItem else { return }
-            self.recordShortOutcome(looped: true)
-            self.player.seek(to: .zero)
-            self.player.play()
+            guard let endedItem = notification.object as? AVPlayerItem else { return }
+            MainActor.assumeIsolated {
+                guard let self, endedItem === self.player.currentItem else { return }
+                self.recordShortOutcome(looped: true)
+                self.player.seek(to: .zero)
+                self.player.play()
+            }
         }
     }
 
@@ -673,7 +674,7 @@ struct ShortsView: View {
     private var windowBounds: CGSize {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first
-        return window?.bounds.size ?? UIScreen.main.bounds.size
+        return window?.bounds.size ?? scenes.first?.screen.bounds.size ?? .zero
     }
 
     var body: some View {

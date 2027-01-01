@@ -447,7 +447,7 @@ final class GlowPlayerManager: ObservableObject {
             resetStation()
             queue = updated
             queueIndex = updated.firstIndex { $0.id == currentVideo?.id } ?? -1
-            playNext()
+            self.playNext()
             return
         }
         queue = updated
