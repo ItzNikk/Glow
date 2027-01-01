@@ -269,6 +269,19 @@ struct StreamOption: Identifiable, Hashable, Codable {
     var audioTrackName: String? = nil
     var isDefaultAudioTrack: Bool = false
 
+    var isFreshMediaURL: Bool {
+        guard let parts = URLComponents(string: url), parts.scheme == "https",
+              let host = parts.host, !host.isEmpty else { return false }
+        let path = parts.path.split(separator: "/")
+        let queryExpiry = parts.queryItems?.first(where: { $0.name == "expire" })?.value
+        let pathExpiry = path.firstIndex(of: "expire").flatMap { index in
+            path.indices.contains(index + 1) ? String(path[index + 1]) : nil
+        }
+        guard let raw = queryExpiry ?? pathExpiry else { return true }
+        guard let expiry = TimeInterval(raw) else { return false }
+        return expiry > Date().timeIntervalSince1970 + 60
+    }
+
     var parsedURL: URL? { URL(string: url) }
 }
 

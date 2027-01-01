@@ -33,7 +33,7 @@ final class ShortsFeedController: ObservableObject {
     @Published var streamDebugInfo: String?
     @Published var playbackErrorMessage: String?
 
-    private(set) var isTabActive: Bool = false
+    @Published private(set) var isTabActive: Bool = false
 
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
@@ -41,6 +41,7 @@ final class ShortsFeedController: ObservableObject {
     private var loadToken = UUID()
     private var candidateQueue: [StreamOption] = []
     private var candidateIndex: Int = 0
+    private weak var displayedItem: AVPlayerItem?
     private var videoCheckTask: Task<Void, Never>?
     private var feedTask: Task<Void, Never>?
     private var loadMoreTask: Task<Void, Never>?
@@ -64,6 +65,7 @@ final class ShortsFeedController: ObservableObject {
     }
 
     deinit {
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
@@ -79,7 +81,10 @@ final class ShortsFeedController: ObservableObject {
             return
         }
 
-        if isTabActive {
+        if isTabActive && shorts.isEmpty && !mainPlayer.cachedHomeShorts.isEmpty {
+            feedTask?.cancel()
+            isFeedLoading = false
+        } else if isTabActive {
             if shorts.isEmpty {
                 if !isFeedLoading {
                     startInitialLoad(mainPlayer: mainPlayer, store: store, neuro: neuro)
@@ -312,8 +317,14 @@ final class ShortsFeedController: ObservableObject {
 
     // MARK: - Playback
 
-    func activateShort(_ short: VideoItem, retry: Bool = false) {
-        if activeID == short.id && (isVideoLoading || (player.currentItem != nil && playbackErrorMessage == nil)) {
+    // Adapted from Flow Android Client, ShortsReelRetry.kt (github.com/Flow-Tube/Flow).
+    private var reloadCount = 0
+    private var failedClients = Set<String>()
+    private var resolveTask: Task<Void, Never>?
+    private var failureObserver: NSObjectProtocol?
+
+    func activateShort(_ short: VideoItem, retry: Bool = false, automatic: Bool = false) {
+        if !retry && activeID == short.id && (isVideoLoading || (player.currentItem != nil && playbackErrorMessage == nil)) {
             if !isVideoLoading {
                 player.isMuted = !isVideoReady || isMuted
                 player.play()
@@ -329,8 +340,13 @@ final class ShortsFeedController: ObservableObject {
         isVideoReady = false
         playbackErrorMessage = nil
         streamDebugInfo = nil
-        let failedClients = retry && !usingFallback ? Set(candidateQueue.map(\.clientName)) : Set<String>()
-        usingFallback = retry
+        if !automatic {
+            reloadCount = 0
+            failedClients.removeAll()
+        }
+        let exclusions = failedClients
+        let alternate = reloadCount == 1
+        resolveTask?.cancel()
         candidateQueue = []
         candidateIndex = 0
         videoCheckTask?.cancel()
@@ -338,16 +354,20 @@ final class ShortsFeedController: ObservableObject {
         player.pause()
         player.replaceCurrentItem(with: nil)
 
-        Task { [weak self] in
-            guard let self else { return }
+        videoCheckTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            self?.recoverShort(token: token)
+        }
+        resolveTask = Task { [weak self] in
+            guard let self, self.loadToken == token else { return }
+            if retry { await InnerTubeService.shared.forgetShortStream(short.id) }
+            guard !Task.isCancelled, self.loadToken == token else { return }
             do {
-                // Fast parallel cache-backed Shorts resolution (Apple HLS first, H.264 MP4 fallback).
                 let res = try await InnerTubeService.shared.resolveStreams(
                     videoId: short.id,
-                    preferHLS: true,
-                    isShort: !retry,
+                    preferHLS: !alternate,
                     bypassCache: retry,
-                    excludingClients: failedClients
+                    excludingClients: alternate ? exclusions : []
                 )
                 guard self.loadToken == token else { return }
 
@@ -380,26 +400,37 @@ final class ShortsFeedController: ObservableObject {
                 let preference = LocalStore.shared.settings.preferredQuality
                 let cap: VideoQualityCap = preference == .audioOnly ? .auto : preference
                 if self.activeQualityCap != cap { self.activeQualityCap = cap }
-                let videoOnlyOptions = res.videoOptions.filter { !$0.isAudioOnly }
+                var urls = Set<String>()
+                let videoOnlyOptions = res.videoOptions.filter {
+                    !$0.isAudioOnly && $0.isFreshMediaURL && urls.insert($0.url).inserted
+                }
                 self.candidateQueue = videoOnlyOptions
                 self.candidateIndex = 0
 
-                guard !videoOnlyOptions.isEmpty else {
-                    self.playbackErrorMessage = "No video stream available"
-                    self.isVideoLoading = false
-                    self.activeStreamKey = "none"
-                    if !retry { self.activateShort(short, retry: true) }
-                    return
-                }
                 self.tryCandidate(at: 0, token: token)
-
             } catch {
-                guard self.loadToken == token else { return }
-                self.isVideoLoading = false
-                self.playbackErrorMessage = "Couldn't load this Short."
-                self.activeStreamKey = "err"
-                if !retry { self.activateShort(short, retry: true) }
+                guard !Task.isCancelled else { return }
+                self.recoverShort(token: token)
             }
+        }
+    }
+
+    private func recoverShort(token: UUID) {
+        guard token == loadToken, let short = shorts.first(where: { $0.id == activeID }) else { return }
+        loadToken = UUID()
+        resolveTask?.cancel()
+        videoCheckTask?.cancel()
+        clearItemObservers()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        isPlaying = false
+        isVideoReady = false
+        if reloadCount < 2 {
+            reloadCount += 1
+            activateShort(short, retry: true, automatic: true)
+        } else {
+            isVideoLoading = false
+            playbackErrorMessage = "This Short couldn?t play. Retry or swipe to the next one."
         }
     }
 
@@ -413,24 +444,16 @@ final class ShortsFeedController: ObservableObject {
         }
     }
 
-    private var usingFallback = false
 
     private func tryCandidate(at index: Int, token: UUID) {
         guard loadToken == token else { return }
         guard index < candidateQueue.count else {
-            isVideoLoading = false
-            isPlaying = false
-            clearItemObservers()
-            player.pause()
-            player.replaceCurrentItem(with: nil)
-            playbackErrorMessage = "No playable video track found."
-            if !usingFallback, let short = shorts.first(where: { $0.id == activeID }) {
-                activateShort(short, retry: true)
-            }
+            recoverShort(token: token)
             return
         }
         candidateIndex = index
         let option = candidateQueue[index]
+        failedClients.insert(option.clientName)
         guard let url = option.parsedURL else {
             tryCandidate(at: index + 1, token: token)
             return
@@ -471,8 +494,8 @@ final class ShortsFeedController: ObservableObject {
                 guard self.player.currentItem === observed else { return }
                 if observed.status == .readyToPlay {
                     self.playbackErrorMessage = nil
+                    if self.displayedItem === observed { self.markVideoReady(observed) }
                     if !self.isVideoReady { self.isVideoLoading = true }
-                    // The layer's readyForDisplay callback is the first-frame signal.
                     // Prefer creator's Original audio track over auto-dubbed/translated tracks on HLS Shorts.
                     if option.isHLS,
                        let group = try? await observed.asset.loadMediaSelectionGroup(for: .audible),
@@ -488,6 +511,14 @@ final class ShortsFeedController: ObservableObject {
             }
         }
 
+        failureObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
+        ) { [weak self, weak item] _ in
+            MainActor.assumeIsolated {
+                guard let self, let item, self.player.currentItem === item else { return }
+                self.recoverShort(token: token)
+            }
+        }
         player.isMuted = true
         player.replaceCurrentItem(with: item)
         player.play()
@@ -499,9 +530,12 @@ final class ShortsFeedController: ObservableObject {
         }
     }
 
-    func markVideoReady() {
-        guard player.currentItem?.status == .readyToPlay else { return }
+    func markVideoReady(_ item: AVPlayerItem) {
+        guard player.currentItem === item else { return }
+        displayedItem = item
+        guard item.status == .readyToPlay else { return }
         if !isVideoReady {
+            videoCheckTask?.cancel()
             isVideoReady = true
             player.isMuted = isMuted
             if let activeID { prefetchUpcomingShorts(after: activeID) }
@@ -571,6 +605,7 @@ final class ShortsFeedController: ObservableObject {
         feedTask?.cancel()
         isFeedLoading = false
         loadToken = UUID()
+        resolveTask?.cancel()
         videoCheckTask?.cancel()
         videoCheckTask = nil
         clearItemObservers()
@@ -596,6 +631,9 @@ final class ShortsFeedController: ObservableObject {
     }
 
     private func clearItemObservers() {
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
+        failureObserver = nil
+        displayedItem = nil
         statusObservation?.invalidate()
         statusObservation = nil
         timeControlObservation?.invalidate()
@@ -665,38 +703,19 @@ struct ShortsView: View {
     @State private var backDragProgress: CGFloat = 0
     @State private var didCrossBackThreshold: Bool = false
 
-    private var windowSafeInsets: UIEdgeInsets {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first
-        return window?.safeAreaInsets ?? .zero
-    }
-
-    private var windowBounds: CGSize {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first
-        return window?.bounds.size ?? scenes.first?.screen.bounds.size ?? .zero
-    }
-
     var body: some View {
-        // Solid non-lazy root so Tab("Shorts") always has valid bounds & lifecycle on iOS 26/27.
-        Color.black
-            .ignoresSafeArea()
+        // Measure the tab's unobscured region before expanding the video to the screen edges.
+        GeometryReader { tab in
+            let tabFrame = tab.frame(in: .global)
+            let safeTop = tabFrame.minY + tab.safeAreaInsets.top
+            let safeBottom = tabFrame.maxY - tab.safeAreaInsets.bottom
+            Color.black
             .overlay {
                 GeometryReader { geo in
-                    let pageSize: CGSize = {
-                        if geo.size.width > 100 && geo.size.height > 100 {
-                            return geo.size
-                        }
-                        let fallback = windowBounds
-                        return CGSize(
-                            width: geo.size.width > 100 ? geo.size.width : fallback.width,
-                            height: geo.size.height > 100 ? geo.size.height : fallback.height
-                        )
-                    }()
-                    let realInsets: UIEdgeInsets = (geo.safeAreaInsets.top > 0 || geo.safeAreaInsets.bottom > 0) ? .zero : windowSafeInsets
-                    let topInset = max(geo.safeAreaInsets.top, realInsets.top)
-                    let bottomInset = max(geo.safeAreaInsets.bottom, realInsets.bottom)
+                    let pageSize = geo.size
                     let containerGlobal = geo.frame(in: .global)
+                    let topInset = max(0, safeTop - containerGlobal.minY)
+                    let bottomInset = max(0, containerGlobal.maxY - safeBottom)
                     let openT = max(0, min(1, transitionProgress))
 
                     let activeSourceFrame: CGRect? = isClosingToOrigin
@@ -850,7 +869,8 @@ struct ShortsView: View {
                     }
                 }
             }
-            .ignoresSafeArea()
+            .ignoresSafeArea(.container, edges: .vertical)
+        }
             .onAppear {
                 if isTabSelected {
                     if isOverlayMode || !controller.isTabActive {
@@ -871,6 +891,10 @@ struct ShortsView: View {
                         controller.stop()
                     }
                 }
+            }
+            .onChange(of: player.cachedHomeShorts.first?.id) { _, id in
+                guard id != nil, isTabSelected, controller.shorts.isEmpty else { return }
+                controller.activateTab(player: player, store: store, neuro: neuro)
             }
             .onChange(of: openingToken) { _, _ in
                 if isTabSelected {
@@ -1157,33 +1181,9 @@ struct ShortsView: View {
         let dragY = reduceMotion ? 0 : verticalDragOffset
 
         return ZStack {
-            if isTabSelected {
-                ShortsAVPlayerLayerView(
-                    player: controller.player,
-                    isVideoReady: controller.isVideoReady,
-                    autoPiPEnabled: isTabSelected && store.settings.autoPiPEnabled && controller.isPlaying,
-                    togglePiPTrigger: $togglePiP,
-                    onReadyForDisplay: {
-                        guard controller.player.currentItem != nil else { return }
-                        controller.markVideoReady()
-                    },
-                    onPiPStateChange: { active in
-                        controller.isPiPActive = active
-                    },
-                    onRestoreFromPiP: {
-                        if !isOverlayMode, let activeShort {
-                            player.openShort(activeShort, inQueue: controller.shorts)
-                        }
-                    }
-                )
-                .frame(width: pageSize.width, height: pageSize.height)
-                .offset(y: dragY)
-                .allowsHitTesting(false)
-            }
-
             ForEach(visible) { item in
                 let idx = controller.shorts.firstIndex(where: { $0.id == item.id }) ?? current
-                let isCardActive = (idx == current && isTabSelected)
+                let isCardActive = idx == current && controller.isTabActive
                 ShortCardView(
                     short: item,
                     isActive: isCardActive,
@@ -1209,7 +1209,36 @@ struct ShortsView: View {
                     onRetry: { controller.activateShort(item, retry: true) },
                     onPause: { controller.pause() },
                     onDismissShort: { controller.dismissAndAdvance(from: item.id) }
-                )
+                ) {
+                    if isCardActive {
+                        if controller.playbackErrorMessage != nil {
+                            WebFallbackPlayerView(videoId: item.id)
+                                .id(item.id)
+                                .frame(width: pageSize.width, height: pageSize.height)
+                        } else {
+                            ShortsAVPlayerLayerView(
+                                player: controller.player,
+                                isVideoReady: controller.isVideoReady,
+                                autoPiPEnabled: controller.isTabActive && store.settings.autoPiPEnabled && controller.isPlaying,
+                                togglePiPTrigger: $togglePiP,
+                                onReadyForDisplay: { displayed in
+                                    guard controller.activeID == item.id else { return }
+                                    controller.markVideoReady(displayed)
+                                },
+                                onPiPStateChange: { active in
+                                    controller.isPiPActive = active
+                                },
+                                onRestoreFromPiP: {
+                                    if !isOverlayMode, let activeShort {
+                                        player.openShort(activeShort, inQueue: controller.shorts)
+                                    }
+                                }
+                            )
+                            .frame(width: pageSize.width, height: pageSize.height)
+                            .allowsHitTesting(false)
+                        }
+                    }
+                }
                 .offset(y: CGFloat(idx - current) * pageSize.height + dragY)
             }
         }
@@ -1218,7 +1247,7 @@ struct ShortsView: View {
     }
 }
 
-private struct ShortCardView: View {
+private struct ShortCardView<Surface: View>: View {
     let short: VideoItem
     let isActive: Bool
     let isVideoReady: Bool
@@ -1249,26 +1278,22 @@ private struct ShortCardView: View {
     @EnvironmentObject private var neuro: GlowNeuroEngine
     @EnvironmentObject private var downloads: DownloadManager
 
+    @ViewBuilder let surface: () -> Surface
+
     @State private var showLikeBurst = false
     @State private var showChannelSheet = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            // Inactive cards cover with solid black; active card is transparent so the single
-            // persistent ShortsAVPlayerLayerView behind the pager shows through cleanly.
-            if !isActive {
-                Color.black
+            Color.black.frame(width: viewportSize.width, height: viewportSize.height)
+            if !isVideoReady && playbackErrorMessage == nil {
+                AsyncThumbView(url: short.highResThumbnailURL, contentMode: .fill, cornerRadius: 0, maxPixelSize: 1080)
                     .frame(width: viewportSize.width, height: viewportSize.height)
+                    .clipped()
+                    .allowsHitTesting(false)
             }
-
-            // Thumbnail sits ABOVE the live player layer and fades away the instant the first frame renders.
-            AsyncThumbView(url: short.highResThumbnailURL, contentMode: .fill, cornerRadius: 0, maxPixelSize: 1080)
-                .frame(width: viewportSize.width, height: viewportSize.height)
-                .background(Color.black)
-                .clipped()
-                .opacity(isVideoReady ? 0 : 1)
-                .animation(.easeOut(duration: 0.16), value: isVideoReady)
-                .allowsHitTesting(false)
+            // Keep a single surface in the active card, above its placeholder and below controls.
+            surface()
 
             if isActive, let diag = streamDebugInfo, !isVideoReady {
                 VStack(spacing: 8) {
@@ -1324,6 +1349,8 @@ private struct ShortCardView: View {
                     }
                 }
 
+                .allowsHitTesting(playbackErrorMessage == nil)
+
             if showLikeBurst {
                 Image(systemName: "heart.fill")
                     .font(.system(size: 84))
@@ -1349,32 +1376,20 @@ private struct ShortCardView: View {
                     .allowsHitTesting(false)
             }
 
-            if isActive, let err = playbackErrorMessage {
-                VStack(spacing: 10) {
-                    Text(err)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                    HStack(spacing: 10) {
-                        Button("Retry") {
-                            onRetry()
-                        }
-                        .glowGlassButtonStyle()
-
-                        Button("Full Player") {
-                            onPause()
-                            player.playVideo(short, forceVideoPlayer: true)
-                        }
-                        .glowGlassProminentButtonStyle()
-                    }
-                }
-                .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if isActive && playbackErrorMessage != nil && !isImmersiveFullscreen {
+                Button("Retry native player", systemImage: "arrow.clockwise", action: onRetry)
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .padding(10)
+                    .background(.black.opacity(0.65), in: Capsule())
+                    .padding(.top, topInset + 58)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
 
             let rightRailWidth: CGFloat = 52
             let horizontalPad: CGFloat = 14
             let interSpacing: CGFloat = 10
-            let textColumnWidth = max(120, viewportSize.width - (horizontalPad * 2) - rightRailWidth - interSpacing)
+            let textColumnWidth = max(0, viewportSize.width - (horizontalPad * 2) - rightRailWidth - interSpacing)
 
             if !isImmersiveFullscreen {
             HStack(alignment: .bottom, spacing: interSpacing) {
@@ -1436,12 +1451,12 @@ private struct ShortCardView: View {
                     Text(short.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
-                        .lineLimit(2)
+                        .lineLimit(compactControls ? 1 : 2)
                         .truncationMode(.tail)
                         .minimumScaleFactor(0.86)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: textColumnWidth, alignment: .leading)
-                    if !short.viewCountText.isEmpty {
+                    if !compactControls && !short.viewCountText.isEmpty {
                         Text(short.viewCountText)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.white.opacity(0.85))
@@ -1452,7 +1467,7 @@ private struct ShortCardView: View {
                 }
                 .frame(width: textColumnWidth, alignment: .leading)
 
-                VStack(spacing: 12) {
+                VStack(spacing: compactControls ? 2 : 12) {
                     shortActionButton(
                         icon: store.isFavorite(short.id) ? "heart.fill" : "heart",
                         label: "Like",
@@ -1473,17 +1488,18 @@ private struct ShortCardView: View {
                         store.toggleShortBookmark(short)
                     }
 
-                    shortActionButton(
-                        icon: isImmersiveFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                        label: "Full",
-                        accessibility: "Toggle full screen Short"
-                    ) {
-                        GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            onToggleFullscreen()
+                    if !compactControls {
+                        shortActionButton(
+                            icon: isImmersiveFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                            label: "Full",
+                            accessibility: "Toggle full screen Short"
+                        ) {
+                            GlowHaptics.selection(enabled: store.settings.hapticsEnabled)
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                onToggleFullscreen()
+                            }
                         }
                     }
-
                     Menu {
                         Button {
                             neuro.recordInterested(video: short)
@@ -1615,19 +1631,21 @@ private struct ShortCardView: View {
                                 .foregroundStyle(.white)
                                 .frame(width: 42, height: 42)
                                 .background(Color.black.opacity(0.45), in: Circle())
-                            Text("More")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
+                            if !compactControls {
+                                Text("More")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
                         }
-                        .frame(width: 52)
+                        .frame(width: 52, height: compactControls ? 44 : nil)
                     }
                     .accessibilityLabel("More options for Short")
                 }
             }
             .padding(.horizontal, horizontalPad)
-            .padding(.bottom, max(bottomInset, 20) + (isOverlayMode ? 24 : 74))
+            .padding(.bottom, bottomInset + 12)
             .frame(width: viewportSize.width, alignment: .bottom)
             .opacity(chromeOpacity)
             .transition(.opacity)
@@ -1659,6 +1677,10 @@ private struct ShortCardView: View {
         }
     }
 
+    private var compactControls: Bool {
+        viewportSize.height - topInset - bottomInset < 410
+    }
+
     private func shortActionButton(
         icon: String,
         label: String,
@@ -1673,14 +1695,16 @@ private struct ShortCardView: View {
                     .foregroundStyle(tint)
                     .shadow(color: Color.black.opacity(0.65), radius: 4, y: 1)
                     .frame(width: 40, height: 36)
-                Text(label)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .shadow(color: Color.black.opacity(0.75), radius: 3, y: 1)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                if !compactControls {
+                    Text(label)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .shadow(color: Color.black.opacity(0.75), radius: 3, y: 1)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
             }
-            .frame(width: 52)
+            .frame(width: 52, height: compactControls ? 44 : nil)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibility)
@@ -1689,13 +1713,13 @@ private struct ShortCardView: View {
 
 /// Hardware-composited AVPlayerLayer host with native vertical Picture-in-Picture support
 /// (same proven architecture as `VideoSurfaceView` in the working full video player).
-/// Always mounted at opacity=1 behind the fading thumbnail overlay.
+/// Mounted only for the active card.
 private struct ShortsAVPlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     let isVideoReady: Bool
     let autoPiPEnabled: Bool
     @Binding var togglePiPTrigger: Bool
-    let onReadyForDisplay: () -> Void
+    let onReadyForDisplay: (AVPlayerItem) -> Void
     let onPiPStateChange: (Bool) -> Void
     let onRestoreFromPiP: () -> Void
 
@@ -1738,7 +1762,7 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
     final class PlayerLayerUIView: UIView, AVPictureInPictureControllerDelegate {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
-        var onReadyForDisplay: () -> Void
+        var onReadyForDisplay: (AVPlayerItem) -> Void
         var onPiPStateChange: (Bool) -> Void
         var onRestoreFromPiP: () -> Void
         private var pipController: AVPictureInPictureController?
@@ -1750,7 +1774,7 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
         init(
             player: AVPlayer,
             autoPiPEnabled: Bool,
-            onReadyForDisplay: @escaping () -> Void,
+            onReadyForDisplay: @escaping (AVPlayerItem) -> Void,
             onPiPStateChange: @escaping (Bool) -> Void,
             onRestoreFromPiP: @escaping () -> Void
         ) {
@@ -1759,7 +1783,8 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
             self.onPiPStateChange = onPiPStateChange
             self.onRestoreFromPiP = onRestoreFromPiP
             super.init(frame: .zero)
-            backgroundColor = .black
+            backgroundColor = .clear
+            isOpaque = false
             clipsToBounds = true
             isUserInteractionEnabled = false
             playerLayer.videoGravity = .resizeAspectFill
@@ -1799,9 +1824,9 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
             guard playerLayer.isReadyForDisplay, let item = playerLayer.player?.currentItem else { return }
             DispatchQueue.main.async { [weak self, weak item] in
                 guard let self, let item, self.playerLayer.player?.currentItem === item,
-                      self.playerLayer.isReadyForDisplay, item.status == .readyToPlay,
+                      self.playerLayer.isReadyForDisplay,
                       self.window != nil, !self.bounds.isEmpty else { return }
-                self.onReadyForDisplay()
+                self.onReadyForDisplay(item)
             }
         }
 
