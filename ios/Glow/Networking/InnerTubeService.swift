@@ -500,7 +500,7 @@ actor InnerTubeService {
                 for item in batch where item.id.count == 11 && seen.insert(item.id).inserted {
                     collected.append(item)
                 }
-                if collected.count >= 6 { group.cancelAll(); break }
+                if !collected.isEmpty { group.cancelAll(); break }
             }
         }
 

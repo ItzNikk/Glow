@@ -399,8 +399,10 @@ enum InnerTubeParsers {
     }
 
     private static func parseShortsLockupViewModel(_ obj: [String: Any]) -> VideoItem? {
-        let videoId = firstString(in: obj, path: ["onTap", "innertubeCommand", "reelWatchEndpoint", "videoId"]) ?? ""
-        guard !videoId.isEmpty else { return nil }
+        let direct = firstString(in: obj, path: ["onTap", "innertubeCommand", "reelWatchEndpoint", "videoId"])
+        let videoId = direct ?? collectObjects(in: obj, matching: ["reelWatchEndpoint"], limit: 4)
+            .compactMap { $0.1["videoId"] as? String }.first ?? ""
+        guard videoId.count == 11 else { return nil }
         let title = firstString(in: obj, path: ["overlayMetadata", "primaryText", "content"]) ?? "Short"
         let views = firstString(in: obj, path: ["overlayMetadata", "secondaryText", "content"]) ?? ""
         let thumb = bestThumbnail(from: obj["thumbnail"], fallbackVideoId: videoId)
