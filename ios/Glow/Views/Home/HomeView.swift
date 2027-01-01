@@ -186,6 +186,7 @@ struct HomeView: View {
                                             subShelf.removeAll(where: { $0.id == video.id })
                                         }
                                     }
+                                    .modifier(VisibleFeedCard(id: video.id))
                                     .onAppear {
                                         if idx >= 2 { hasScrolledDown = true }
                                         prefetchUpcoming(from: idx)
@@ -212,6 +213,7 @@ struct HomeView: View {
                                         subShelf.removeAll(where: { $0.id == video.id })
                                     }
                                 }
+                                .modifier(VisibleFeedCard(id: video.id))
                                 .onAppear {
                                     if idx >= 2 { hasScrolledDown = true }
                                     prefetchUpcoming(from: idx)
@@ -830,7 +832,6 @@ struct HomeView: View {
                     videos = fresh
                     continuationToken = token
                     pagedCount = 0
-                    neuro.recordImpressions(fresh.prefix(12).map(\.id))
                     prefetchUpcoming(from: -1)
                     return
                 }
@@ -843,7 +844,6 @@ struct HomeView: View {
                 let wasEmpty = videos.isEmpty
                 // Append-only: never reorder cards already on screen!
                 videos.append(contentsOf: fresh)
-                neuro.recordImpressions(fresh.prefix(12).map(\.id))
                 if wasEmpty {
                     prefetchUpcoming(from: -1)
                 }
@@ -1013,5 +1013,20 @@ struct HomeView: View {
             ),
             for: category
         )
+    }
+}
+
+private struct VisibleFeedCard: ViewModifier {
+    let id: String
+    @Environment(\.scenePhase) private var scene
+    @State private var visible = false
+
+    func body(content: Content) -> some View {
+        content.onScrollVisibilityChange(threshold: 0.55) { visible = $0 }
+            .task(id: visible && scene == .active) {
+                guard visible, scene == .active else { return }
+                do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+                GlowNeuroEngine.shared.recordImpressions([id])
+            }
     }
 }

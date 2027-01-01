@@ -737,7 +737,7 @@ struct SearchView: View {
         let isCurrent = player.currentVideo?.id == video.id
         let isFav = store.isFavorite(video.id)
         return Button {
-            player.playMusic(video, inQueue: results.videos)
+            player.playSearchSong(video)
         } label: {
             HStack(spacing: 12) {
                 AsyncThumbView(url: video.highResThumbnailURL, cornerRadius: 10, maxPixelSize: 240)
@@ -769,6 +769,9 @@ struct SearchView: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
+            Button("Start radio", systemImage: "radio") {
+                player.playSearchSong(video, startRadio: true)
+            }
             Button("Play next", systemImage: "text.insert") {
                 var song = video
                 song.isMusic = true

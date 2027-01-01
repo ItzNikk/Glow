@@ -79,7 +79,6 @@ final class GlowNeuroEngine: ObservableObject {
         static let impressionPenaltyHeavy: Double = 0.05
         static let impressionPenaltyMedium: Double = 0.30
         static let impressionPenaltyLight: Double = 0.85
-        static let shortsLearningPenalty: Double = 0.01
         static let notInterestedGlobalRate: Double = -0.35
         static let notInterestedTimeRate: Double = -0.25
         static let rejectionHalfLifeDays: Double = 30.0
@@ -139,6 +138,7 @@ final class GlowNeuroEngine: ObservableObject {
         var totalDocuments: Int = 0
         var suppressedVideoIDs: [String] = []
         var suppressedChannelIDs: [String] = []
+        var adaptive: FeedMemory?
         var impressionCounts: [String: Int] = [:]
         var completionByVideo: [String: Double] = [:]
         var rejectionWeights: [String: Double] = [:]
@@ -191,8 +191,13 @@ final class GlowNeuroEngine: ObservableObject {
 
     func recordWatch(video: VideoItem, completionRatio: Double) {
         guard LocalStore.shared.settings.neuroEnabled, !LocalStore.shared.isIncognito else { return }
-        let weightScale = video.isShort ? Const.shortsLearningPenalty * 15.0 : 1.0
-        let reward = max(0.05, min(1.0, completionRatio)) * weightScale
+        if video.isShort { learnShort(video, reward: completionRatio); return }
+        if completionRatio >= 0.5 && !video.isMusic {
+            var memory = state.adaptive ?? FeedMemory()
+            memory.watch(video)
+            state.adaptive = memory
+        }
+        let reward = max(0.05, min(1.0, completionRatio))
         let pairs = extractTokensWithDisplay(from: video)
         let tokens = pairs.map(\.stem)
         updateVectors(tokensWithDisplay: pairs, delta: reward)
@@ -207,6 +212,7 @@ final class GlowNeuroEngine: ObservableObject {
     }
 
     func recordLike(video: VideoItem) {
+        if video.isShort { learnShort(video, reward: 1.6); return }
         guard LocalStore.shared.settings.neuroEnabled, !LocalStore.shared.isIncognito else { return }
         updateVectors(tokensWithDisplay: extractTokensWithDisplay(from: video), delta: 0.55)
         updateChannel(id: video.channelId, name: video.channelName, target: 0.95)
@@ -216,6 +222,7 @@ final class GlowNeuroEngine: ObservableObject {
 
     /// Strong explicit positive signal triggered from the three-dot "Interested" action.
     func recordInterested(video: VideoItem) {
+        if video.isShort { learnShort(video, reward: 1.8); return }
         guard !LocalStore.shared.isIncognito else { return }
         let pairs = extractTokensWithDisplay(from: video)
         let tokens = pairs.map(\.stem)
@@ -257,7 +264,9 @@ final class GlowNeuroEngine: ObservableObject {
 
     func recordSearch(query: String) {
         guard LocalStore.shared.settings.neuroEnabled, !LocalStore.shared.isIncognito else { return }
-        updateVectors(tokensWithDisplay: GlowTextTokenizer.tokenizeWithDisplay(query), delta: 0.25)
+        let wrappers: Set<String> = ["how","does","why","what","work","explain","explained","tutorial","best","watch","video","videos","the","and","que","para","los","las","des","les","und","wie","kya","kaise"]
+        let subject = GlowTextTokenizer.tokenizeWithDisplay(query).filter { !wrappers.contains($0.display) }
+        updateVectors(tokensWithDisplay: subject, delta: 0.35 / sqrt(Double(max(1, subject.count))))
         save()
     }
 
@@ -308,6 +317,7 @@ final class GlowNeuroEngine: ObservableObject {
         let totalDocuments: Int
         let suppressedVideoIDs: Set<String>
         let suppressedChannelIDs: Set<String>
+        let memory: FeedMemory
         let impressionCounts: [String: Int]
         let completionByVideo: [String: Double]
         let rejectionWeights: [String: Double]
@@ -322,6 +332,7 @@ final class GlowNeuroEngine: ObservableObject {
         decayRejectionsIfNeeded()
         let bucketKey = TimeBucket.current().rawValue
         let settings = LocalStore.shared.settings
+        let memory = LocalStore.shared.isIncognito ? FeedMemory() : state.adaptive ?? FeedMemory()
         return RankSnapshot(
             globalTopics: state.globalTopics,
             bucketTopics: state.bucketTopics[bucketKey] ?? [:],
@@ -331,7 +342,8 @@ final class GlowNeuroEngine: ObservableObject {
             totalDocuments: state.totalDocuments,
             suppressedVideoIDs: suppressedVideoSet,
             suppressedChannelIDs: suppressedChannelSet,
-            impressionCounts: state.impressionCounts,
+            memory: memory,
+            impressionCounts: memory.visibleCounts(state.impressionCounts),
             completionByVideo: state.completionByVideo,
             rejectionWeights: state.rejectionWeights,
             recentSessionTopics: Set(state.sessionTopics.suffix(12)),
@@ -348,6 +360,17 @@ final class GlowNeuroEngine: ObservableObject {
 
     func recordNotInterested(video: VideoItem) {
         guard !LocalStore.shared.isIncognito else { return }
+        if video.isShort {
+            if suppressedVideoSet.insert(video.id).inserted {
+                state.suppressedVideoIDs.append(video.id)
+                if state.suppressedVideoIDs.count > Const.maxSuppressedVideos {
+                    suppressedVideoSet.remove(state.suppressedVideoIDs.removeFirst())
+                }
+            }
+            learnShort(video, reward: -3)
+            save()
+            return
+        }
         let tokens = extractTokens(from: video)
         updateVectors(tokens: tokens, delta: Const.notInterestedGlobalRate, bucketDelta: Const.notInterestedTimeRate)
         if !video.channelId.isEmpty {
@@ -384,14 +407,56 @@ final class GlowNeuroEngine: ObservableObject {
     }
 
     func recordImpressions(_ videoIDs: [String]) {
-        guard !LocalStore.shared.isIncognito else { return }
+        guard !LocalStore.shared.isIncognito, LocalStore.shared.settings.neuroEnabled else { return }
+        var memory = state.adaptive ?? FeedMemory()
+        let now = Date()
         for id in videoIDs {
-            state.impressionCounts[id] = (state.impressionCounts[id] ?? 0) + 1
+            let elapsed = now.timeIntervalSince(memory.seen[id] ?? .distantPast)
+            guard elapsed >= 1800 else { continue }
+            state.impressionCounts[id] = elapsed > 604800 ? 1 : min(5, (state.impressionCounts[id] ?? 0) + 1)
+            memory.seen[id] = now
         }
-        if state.impressionCounts.count > 1000 {
-            let sorted = state.impressionCounts.sorted { $0.value > $1.value }.prefix(500)
-            state.impressionCounts = Dictionary(uniqueKeysWithValues: sorted.map { ($0.key, $0.value) })
+        guard !memory.seen.isEmpty, memory.seen != state.adaptive?.seen else { return }
+        if memory.seen.count > 1200 {
+            memory.seen = Dictionary(uniqueKeysWithValues: memory.seen.sorted { $0.value > $1.value }.prefix(900).map { ($0.key, $0.value) })
+            state.impressionCounts = state.impressionCounts.filter { memory.seen[$0.key] != nil }
         }
+        state.adaptive = memory
+        save()
+    }
+
+    func learnShort(_ video: VideoItem, reward: Double) {
+        guard !LocalStore.shared.isIncognito, LocalStore.shared.settings.neuroEnabled else { return }
+        var memory = state.adaptive ?? FeedMemory()
+        var keys = Array(GlowTextTokenizer.tokenize(video.title).prefix(5))
+        if !video.channelId.isEmpty { keys.append("#" + video.channelId) }
+        for key in Set(keys) {
+            memory.reels[key] = min(6, max(-6, (memory.reels[key] ?? 0) * 0.92 + reward))
+        }
+        if memory.reels.count > 800 {
+            memory.reels = memory.reels.filter { abs($0.value) > 0.7 }
+            while memory.reels.count > 700, let key = memory.reels.keys.first { memory.reels.removeValue(forKey: key) }
+        }
+        state.adaptive = memory
+        save()
+    }
+
+    func judgeSeed(_ seed: VideoItem, results: [VideoItem], profile: String) {
+        guard LocalStore.shared.activeProfileId == profile, !LocalStore.shared.isIncognito,
+              LocalStore.shared.settings.neuroEnabled else { return }
+        var memory = state.adaptive ?? FeedMemory()
+        let useful = results.filter { !isSuppressed(videoId: $0.id, channelId: $0.channelId) &&
+            (state.completionByVideo[$0.id] ?? 0) < 0.85 && memory.seen[$0.id] == nil }
+        if results.count >= 10 && useful.count <= 1 { memory.rest[seed.id] = Date() }
+        memory.rest = memory.rest.filter { Date().timeIntervalSince($0.value) < 604800 }
+        if !seed.channelId.isEmpty {
+            memory.neighbours[seed.id] = Array(Set(useful.map(\.channelId).filter { !$0.isEmpty && $0 != seed.channelId })).prefix(12).map { $0 }
+            memory.sources.removeAll { $0 == seed.id }
+            memory.sources.append(seed.id)
+            while memory.sources.count > 60 { memory.neighbours.removeValue(forKey: memory.sources.removeFirst()) }
+        }
+        state.adaptive = memory
+        save()
     }
 
     // MARK: - Ranking

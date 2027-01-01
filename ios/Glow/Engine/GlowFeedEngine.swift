@@ -106,9 +106,10 @@ actor FeedRanker {
         let isColdStart = snapshot.totalInteractions < 30
 
         // Stage 2: Score with explicit named signals (starting mix from Flow iOS guide)
+        let relatedChannels = snapshot.memory.relatedChannels
         let scored: [(candidate: RankedCandidate, primaryTopic: String)] = filtered.map { video in
             let tokens = extractTokens(from: video)
-            let primaryTopic = tokens.first ?? ""
+            let primaryTopic = tokens.sorted().max { snapshot.globalTopics[$0, default: 0] < snapshot.globalTopics[$1, default: 0] } ?? ""
             let globalSim = cosineLike(tokens: tokens, vector: snapshot.globalTopics, dfMap: snapshot.documentFrequency, docs: docs)
             let timeSim = cosineLike(tokens: tokens, vector: snapshot.bucketTopics, dfMap: snapshot.documentFrequency, docs: docs)
 
@@ -264,6 +265,20 @@ actor FeedRanker {
                 )
             }
 
+            if video.isShort {
+                let weights = snapshot.memory.reels
+                let affinity = GlowTextTokenizer.tokenize(video.title).prefix(5).reduce(0.0) { $0 + (weights[$1] ?? 0) }
+                let channel = weights["#" + video.channelId] ?? 0
+                total = 0.45 + freshnessContribution + explorationContribution + min(0.4, max(-0.4, affinity * 0.035 + channel * 0.06))
+                penaltyTotal = 0
+                signals = [SignalContribution(name: "Shorts taste", value: total, detail: "Separate viewing and swipe history")]
+            } else {
+                let adjustment = snapshot.memory.adjustment(video, related: relatedChannels)
+                total += adjustment
+                if abs(adjustment) > 0.01 {
+                    signals.append(SignalContribution(name: "Viewing patterns", value: adjustment, detail: "Creator discovery, language, duration and recent repeats"))
+                }
+            }
             total = max(0.01, total + penaltyTotal)
             signals.sort { abs($0.value) > abs($1.value) }
 
@@ -591,11 +606,9 @@ final class GlowFeedEngine {
         let recentTitles = isIncognito ? [] : Array(neuro.recentWatchedTitles.prefix(10))
         let shouldPlanNextRefresh = (!isIncognito && !isManualRefresh && category == .home && store.settings.appleAIEnabled)
 
-        // Pick recent good watches (>= 50% completion) to pull related videos from (lighter on manual refresh for speed)
-        let goodWatchIDs = (isIncognito || isManualRefresh) ? [] : store.history
-            .filter { !$0.video.isShort && $0.completionRatio >= 0.50 }
-            .prefix(2)
-            .map(\.video.id)
+        let profile = store.activeProfileId
+        let seeds = isIncognito || !snapshot.neuroEnabled ? [] : snapshot.memory.seeds(store: store, snapshot: snapshot)
+        let seedLimit = ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 4
 
         let exploreTopicSet = Set(explorationTopics.map { $0.lowercased() })
         let plannedLowerSet = Set(planned.queries.map { $0.lowercased() })
@@ -702,6 +715,7 @@ final class GlowFeedEngine {
                         var pool: [VideoItem] = []
                         var seen = Set<String>()
                         var firstContinuation: String?
+                        var origins = [String: String]()
                         var dominantLabel = "For your taste"
                         for batch in batches {
                             if firstContinuation == nil, let tok = batch.continuation, !tok.isEmpty {
@@ -711,6 +725,7 @@ final class GlowFeedEngine {
                                 dominantLabel = batch.sourceLabel
                             }
                             for video in batch.videos where seen.insert(video.id).inserted {
+                                origins[video.id] = batch.sourceLabel
                                 pool.append(video)
                             }
                         }
@@ -720,7 +735,9 @@ final class GlowFeedEngine {
                             sourceLabel: dominantLabel,
                             snapshot: snapshot
                         )
-                        let fresh = await waveBuffer.deduplicate(ranked)
+                        let ordered = snapshot.neuroEnabled && !isIncognito
+                            ? FeedMemory.mix(ranked, origins: origins, snapshot: snapshot) : ranked
+                        let fresh = await waveBuffer.deduplicate(ordered)
                         guard !fresh.isEmpty else { return }
                         await self.storeExplanations(fresh)
                         continuation.yield(.videosBatch(fresh.map(\.video), continuation: firstContinuation, source: markWave1 ? "wave1" : "wave2"))
@@ -781,13 +798,14 @@ final class GlowFeedEngine {
                         }
 
                         // C) Related videos of recent good watches
-                        for seedID in goodWatchIDs {
+                        for seed in seeds.prefix(seedLimit) {
                             group.addTask {
                                 guard !Task.isCancelled else { return .none }
-                                guard let next = try? await InnerTubeService.shared.fetchWatchNext(videoId: seedID),
+                                guard let next = try? await InnerTubeService.shared.fetchWatchNext(videoId: seed.id),
                                       !next.related.isEmpty else { return .none }
                                 guard !Task.isCancelled else { return .none }
-                                let items = Array(next.related.filter { !$0.isShort }.prefix(10))
+                                let items = Array(next.related.filter { !$0.isShort && !$0.isMusic }.prefix(16))
+                                await neuro.judgeSeed(seed, results: items, profile: profile)
                                 if !items.isEmpty {
                                     await waveBuffer.add(videos: items, sourceLabel: "Related to recent watch", continuation: nil)
                                     if await waveBuffer.shouldEmitWave1 {
@@ -1006,13 +1024,11 @@ final class GlowFeedEngine {
 
         // Build taste-matched Shorts query (top learned topic + recent search + general fallback)
         var tasteQueries: [String] = []
-        let topTopicList = neuro.topTopicDisplayQueries.prefix(10).map { $0 }
+        let topTopicList = snapshot.memory.reels.filter { !$0.key.hasPrefix("#") && $0.value > 0.5 }
+            .sorted { $0.value > $1.value }.prefix(10).map(\.key)
         if !topTopicList.isEmpty {
             let topic = topTopicList[pageIndex % topTopicList.count]
             tasteQueries.append("\(topic) #shorts")
-        }
-        if pageIndex % 3 == 1, let search = store.recentSearches.first, !search.isEmpty {
-            tasteQueries.append("\(search) #shorts")
         }
         if tasteQueries.isEmpty {
             tasteQueries.append(defaultPool[pageIndex % defaultPool.count])
@@ -1232,8 +1248,6 @@ final class GlowFeedEngine {
             And recent watched titles: \(titles.joined(separator: " | "))
             Output exactly 4 short YouTube search queries (one per line, no numbering, no quotes) that discover fresh related videos matching the viewer's taste while adding variety.
             """
-            await FeedAIActivity.shared.begin()
-            defer { Task { @MainActor in FeedAIActivity.shared.end() } }
             do {
                 let session = LanguageModelSession()
                 let response = try await session.respond(to: prompt)

@@ -308,39 +308,55 @@ actor InnerTubeService {
         return (page.bundle.videos.filter { !$0.isShort }, page.continuation)
     }
 
-    func songRadio(seed: VideoItem, excluding: Set<String>) async -> [VideoItem] {
+    func songRadio(seed: VideoItem, excluding: Set<String>, filter: StationFilter? = nil) async -> (songs: [VideoItem], filters: [StationFilter]) {
         let client = YouTubeClientConfig.webRemix
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "context": client.contextDictionary(gl: localeGL, hl: localeHL, visitorData: visitorData),
             "videoId": seed.id,
-            "playlistId": "RDAMVM" + seed.id,
+            "playlistId": filter?.playlistID ?? ("RDAMVM" + seed.id),
             "isAudioOnly": true
         ]
+        if let params = filter?.params { body["params"] = params }
+        var filters: [StationFilter] = []
         var seen = excluding
         var songs: [VideoItem] = []
-        if let json = try? await postJSON(urlString: YouTubeClientConfig.apiYouTubeMusic + "next",
-                                         client: client, origin: YouTubeClientConfig.originYouTubeMusic, body: body) {
-            for (_, row) in InnerTubeParsers.collectObjects(in: json, matching: ["playlistPanelVideoRenderer"]) {
-                guard let id = row["videoId"] as? String, id.count == 11,
-                      row["unplayableText"] == nil, seen.insert(id).inserted else { continue }
-                let title = InnerTubeParsers.text(from: row["title"])
-                guard !title.isEmpty else { continue }
-                let byline = row["shortBylineText"] ?? row["longBylineText"]
-                let artist = InnerTubeParsers.collectObjects(in: byline ?? [:], matching: ["browseEndpoint"])
-                    .compactMap { $0.1["browseId"] as? String }.first { $0.hasPrefix("UC") }
-                let length = InnerTubeParsers.text(from: row["lengthText"])
-                let thumb = InnerTubeParsers.bestThumbnail(from: row["thumbnail"], fallbackVideoId: id)
-                songs.append(VideoItem(id: id, title: title, channelName: InnerTubeParsers.text(from: byline),
-                                       channelId: artist ?? "", thumbnailURL: thumb,
-                                       durationSeconds: GlowFormat.parseDuration(length),
-                                       durationText: length, isMusic: true))
+        // Retry the music watch-next endpoint without a station ID if the mix is unavailable.
+        for attempt in 0...(filter == nil ? 1 : 0) {
+            guard !Task.isCancelled else { return ([], []) }
+            if attempt == 1 { body.removeValue(forKey: "playlistId") }
+            if let json = try? await postJSON(urlString: YouTubeClientConfig.apiYouTubeMusic + "next",
+                                             client: client, origin: YouTubeClientConfig.originYouTubeMusic, body: body) {
+                // Flow Android Client's RadioFilter.kt documents which chips change the station.
+                for (_, chip) in InnerTubeParsers.collectObjects(in: json, matching: ["chipCloudChipRenderer"]) {
+                    guard let nav = chip["navigationEndpoint"] as? [String: Any],
+                          let update = nav["queueUpdateCommand"] as? [String: Any],
+                          let fetch = update["fetchContentsCommand"] as? [String: Any],
+                          let watch = fetch["watchEndpoint"] as? [String: Any],
+                          let id = watch["playlistId"] as? String, !id.isEmpty else { continue }
+                    let label = InnerTubeParsers.text(from: chip["text"])
+                    let option = StationFilter(label: label, playlistID: id, params: watch["params"] as? String,
+                                               selected: chip["isSelected"] as? Bool == true)
+                    if !label.isEmpty && !filters.contains(where: { $0.id == option.id }) { filters.append(option) }
+                }
+                for (_, row) in InnerTubeParsers.collectObjects(in: json, matching: ["playlistPanelVideoRenderer"]) {
+                    guard let id = row["videoId"] as? String, id.count == 11,
+                          row["unplayableText"] == nil, seen.insert(id).inserted else { continue }
+                    let title = InnerTubeParsers.text(from: row["title"])
+                    guard !title.isEmpty else { continue }
+                    let byline = row["shortBylineText"] ?? row["longBylineText"]
+                    let artist = InnerTubeParsers.collectObjects(in: byline ?? [:], matching: ["browseEndpoint"])
+                        .compactMap { $0.1["browseId"] as? String }.first { $0.hasPrefix("UC") }
+                    let length = InnerTubeParsers.text(from: row["lengthText"])
+                    let thumb = InnerTubeParsers.bestThumbnail(from: row["thumbnail"], fallbackVideoId: id)
+                    songs.append(VideoItem(id: id, title: title, channelName: InnerTubeParsers.text(from: byline),
+                                           channelId: artist ?? "", thumbnailURL: thumb,
+                                           durationSeconds: GlowFormat.parseDuration(length),
+                                           durationText: length, isMusic: true))
+                }
             }
+            if !songs.isEmpty { break }
         }
-        if songs.isEmpty, !Task.isCancelled,
-           let results = try? await search(query: seed.channelName + " " + seed.title + " songs", filter: .music) {
-            songs = results.videos.filter { seen.insert($0.id).inserted && !$0.isLive && !$0.isShort }
-        }
-        return songs
+        return (songs, filters)
     }
 
     func fetchMusicHome(seeds: [String] = [], mood: String? = nil) async throws -> [(title: String, items: [VideoItem])] {
@@ -1938,4 +1954,14 @@ actor InnerTubeService {
         }
         return InnerTubeParsers.firstString(in: json, path: ["endpoint", "browseEndpoint", "browseId"])
     }
+}
+
+
+// Station controls inspired by Flow Android Client https://github.com/Flow-Tube/Flow
+struct StationFilter: Identifiable, Sendable {
+    let label: String
+    let playlistID: String
+    let params: String?
+    let selected: Bool
+    var id: String { playlistID + "|" + (params ?? "") }
 }

@@ -178,6 +178,18 @@ struct MusicTaste {
         return clampedArtist + seedBoost + songScore + langScore - recentPenalty - skipPenalty
     }
 
+    func continuationTracks(_ tracks: [VideoItem], after seed: VideoItem) -> [VideoItem] {
+        let tags: Set<String> = ["chill", "acoustic", "remix", "live", "party", "lofi", "sad", "dance", "rap", "rock", "ambient", "instrumental", "romantic", "slowed"]
+        let mood = tags.intersection(GlowTextTokenizer.tokenize(seed.title))
+        let language = MusicLanguageDetector.detect(track: seed, customLanguages: preferredLanguageSet).confidentPrimary
+        let candidates = rank(tracks.filter { $0.id != seed.id }, limit: 24, seedArtist: seed.channelName)
+        return candidates.enumerated().map { index, track -> (VideoItem, Int) in
+            let similar = !mood.isDisjoint(with: GlowTextTokenizer.tokenize(track.title))
+            let sameLanguage = language != nil && MusicLanguageDetector.detect(track: track, customLanguages: preferredLanguageSet).confidentPrimary == language
+            return (track, (similar ? 8 : 0) + (sameLanguage ? 6 : 0) - index)
+        }.sorted { $0.1 > $1.1 }.map { $0.0 }
+    }
+
     func rank(_ tracks: [VideoItem], limit: Int, seedArtist: String? = nil) -> [VideoItem] {
         rankInternal(tracks, limit: limit, seedArtist: seedArtist, includeRecentPenalty: true)
     }

@@ -221,6 +221,28 @@ struct MusicView: View {
         if !smart.isEmpty {
             list.append(("smart", "Smart Mix", "Your taste + discovery", "sparkles", .red, smart))
         }
+        if !store.isIncognito {
+            let taste = currentTaste
+            let day = Int(Date().timeIntervalSince1970 / 86400)
+            let pool = Array(smart.prefix(48))
+            if pool.count >= 5 {
+                let offset = day % pool.count
+                let daily = Array(pool.dropFirst(offset)) + Array(pool.prefix(offset))
+                list.append(("daily", "Daily Mix", "A new rotation each day", "sun.max.fill", .orange, Array(daily.prefix(20))))
+            }
+            let old = store.history.filter { $0.video.isMusic && $0.completionRatio >= 0.65 &&
+                Date().timeIntervalSince($0.lastWatchedAt) > 14 * 86400 }.prefix(80).map(\.video)
+            let rediscover = taste.rank(old, limit: 24)
+            if !rediscover.isEmpty {
+                list.append(("rediscover", "Rediscover", "Favorites from weeks ago", "clock.arrow.circlepath", .purple, rediscover))
+            }
+            if let seed = recentMusic.first {
+                let session = taste.continuationTracks(smart, after: seed)
+                if !session.isEmpty {
+                    list.append(("session", "Keep the vibe", seed.channelName, "waveform", .indigo, session))
+                }
+            }
+        }
         if !likedSongs.isEmpty {
             list.append(("liked", "Liked Songs", "\(likedSongs.count) tracks", "heart.fill", .pink, likedSongs))
         }

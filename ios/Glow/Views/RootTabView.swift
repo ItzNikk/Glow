@@ -19,7 +19,6 @@ struct RootTabView: View {
     @StateObject private var shortsController = ShortsFeedController()
     @State private var selectedTab: GlowTab = .home
     @State private var previousTab: GlowTab = .home
-    @ObservedObject private var feedAI = FeedAIActivity.shared
     @State private var homePath: [AppRoute] = []
     @State private var musicPath: [AppRoute] = []
     @State private var youPath: [AppRoute] = []
@@ -44,7 +43,6 @@ struct RootTabView: View {
                     .zIndex(20)
             }
         }
-        .screenGlow(active: feedAI.count > 0)
         .fullScreenCover(isPresented: $player.isVideoSheetPresented, onDismiss: {
             if selectedTab == .shorts && !shortsController.isTabActive {
                 shortsController.activateTab(player: player, store: store, neuro: GlowNeuroEngine.shared)

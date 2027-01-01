@@ -98,6 +98,53 @@ struct PlaybackQueue: View {
             .onMove { source, destination in
                 player.moveInQueue(from: source, to: destination)
             }
+            if player.currentVideo?.isMusic == true && player.infiniteMusic &&
+                !player.shuffleEnabled && player.repeatMode == .off && !player.radioSuggestions.isEmpty {
+                Section {
+                    if !hasUpcoming && player.stationFilters.count > 1 {
+                        Menu {
+                            ForEach(player.stationFilters) { filter in
+                                Button {
+                                    player.tuneStation(filter)
+                                } label: {
+                                    if filter.id == player.stationFilter?.id {
+                                        Label(filter.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(filter.label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Label(player.stationFilter?.label ?? "Tune station", systemImage: "slider.horizontal.3")
+                                Spacer()
+                                if player.tuningStation { ProgressView() }
+                            }
+                        }
+                        .disabled(player.tuningStation)
+                    }
+                    ForEach(player.radioSuggestions) { song in
+                        HStack {
+                            AsyncThumbView(url: song.highResThumbnailURL, cornerRadius: 8, maxPixelSize: 160)
+                                .frame(width: 40, height: 40).clipped()
+                            VStack(alignment: .leading) {
+                                Text(song.title).font(.subheadline).lineLimit(1)
+                                Text(song.channelName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer()
+                            Menu {
+                                Button("Play next", systemImage: "text.insert") { player.enqueue([song], playNext: true) }
+                                Button("Add to queue", systemImage: "text.append") { player.enqueue([song]) }
+                            } label: {
+                                Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel("Queue options for " + song.title)
+                        }
+                    }
+                } header: {
+                    Label("Radio ? after your queue", systemImage: "radio")
+                }
+            }
         }
         .listStyle(.plain)
         .navigationDestination(item: $selectedArtist) { track in

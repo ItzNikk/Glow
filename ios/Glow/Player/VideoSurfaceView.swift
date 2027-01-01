@@ -48,7 +48,8 @@ struct VideoSurfaceView: UIViewRepresentable {
     final class PlayerContainerUIView: UIView, AVPictureInPictureControllerDelegate {
         private static var activePiPHosts: [ObjectIdentifier: PlayerContainerUIView] = [:]
 
-        let playerLayer: AVPlayerLayer
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
         private weak var boundPlayer: AVPlayer?
         private var pipController: AVPictureInPictureController?
         private var resignObserver: NSObjectProtocol?
@@ -69,13 +70,12 @@ struct VideoSurfaceView: UIViewRepresentable {
 
         init(player: AVPlayer, autoPiPEnabled: Bool, backgroundAudioEnabled: Bool? = nil) {
             self.boundPlayer = player
-            self.playerLayer = AVPlayerLayer(player: player)
             self.autoPiPEnabled = autoPiPEnabled
             self.backgroundAudioOverride = backgroundAudioEnabled
             super.init(frame: .zero)
             backgroundColor = .black
             clipsToBounds = true
-            layer.addSublayer(playerLayer)
+            playerLayer.player = player
 
             if AVPictureInPictureController.isPictureInPictureSupported() {
                 let contentSource = AVPictureInPictureController.ContentSource(playerLayer: playerLayer)
@@ -139,14 +139,6 @@ struct VideoSurfaceView: UIViewRepresentable {
 
         required init?(coder: NSCoder) {
             fatalError("init(coder:) has not been implemented")
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            playerLayer.frame = bounds
-            CATransaction.commit()
         }
 
         func setPlayer(_ player: AVPlayer) {

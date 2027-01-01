@@ -110,7 +110,6 @@ struct MusicMixBuilder: View {
                 }
             }
             .navigationTitle("Create playlist")
-            .screenGlow(active: request != nil)
             .keyboardControls()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Close") { dismiss() } }

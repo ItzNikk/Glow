@@ -58,6 +58,10 @@ final class GlowPlayerManager: ObservableObject {
 
     @Published private(set) var player = AVPlayer()
     private let crossfade = MusicCrossfade()
+    @Published private(set) var radioSuggestions: [VideoItem] = []
+    @Published private(set) var stationFilters: [StationFilter] = []
+    @Published private(set) var stationFilter: StationFilter?
+    @Published private(set) var tuningStation = false
     private var radioTask: Task<Void, Never>?
     @Published var infiniteMusic = UserDefaults.standard.object(forKey: "music.infinite") as? Bool ?? LocalStore.shared.settings.autoplayEnabled {
         didSet {
@@ -68,7 +72,7 @@ final class GlowPlayerManager: ObservableObject {
                 radioTask?.cancel()
                 radioTask = nil
                 waitingForRadio = false
-                radioNext = nil
+                resetStation()
                 crossfade.cancel()
             }
         }
@@ -287,6 +291,7 @@ final class GlowPlayerManager: ObservableObject {
             openShort(video, inQueue: newQueue ?? [video])
             return
         }
+        if newQueue != nil || !video.isMusic || !queue.contains(where: { $0.id == video.id }) { resetStation() }
         if let newQueue {
             queue = newQueue
             queueIndex = newQueue.firstIndex(where: { $0.id == video.id }) ?? 0
@@ -387,10 +392,21 @@ final class GlowPlayerManager: ObservableObject {
         shortOpenRequest = UUID()
     }
 
+    // Search is a single-song selection. Only explicit collections provide a queue.
+    func playSearchSong(_ song: VideoItem, startRadio: Bool = false) {
+        if startRadio { infiniteMusic = true }
+        shuffleEnabled = false
+        repeatMode = .off
+        crossfade.cancel()
+        playMusic(song, inQueue: [song])
+    }
+
     func playMusic(_ track: VideoItem, inQueue tracks: [VideoItem]) {
         var copy = track
         copy.isMusic = true
-        let musicQueue = tracks.map { t -> VideoItem in
+        var seen = Set<String>()
+        let source = tracks.contains(where: { $0.id == track.id }) ? tracks : [track] + tracks
+        let musicQueue = source.filter { seen.insert($0.id).inserted }.map { t -> VideoItem in
             var c = t
             c.isMusic = true
             return c
@@ -406,6 +422,7 @@ final class GlowPlayerManager: ObservableObject {
         var seen = Set<String>()
         let incoming = items.filter { $0.id != currentVideo?.id && seen.insert($0.id).inserted }
         guard !incoming.isEmpty else { return }
+        radioSuggestions.removeAll { seen.contains($0.id) }
         var updated = queue
         if playNext {
             updated.removeAll { seen.contains($0.id) }
@@ -418,6 +435,21 @@ final class GlowPlayerManager: ObservableObject {
             updated.append(contentsOf: incoming.filter { !existing.contains($0.id) })
         }
         guard updated != queue else { showToast("Already in queue"); return }
+        if tuningStation {
+            radioTask?.cancel()
+            radioTask = nil
+            tuningStation = false
+        }
+        if waitingForRadio {
+            waitingForRadio = false
+            radioTask?.cancel()
+            radioTask = nil
+            resetStation()
+            queue = updated
+            queueIndex = updated.firstIndex { $0.id == currentVideo?.id } ?? -1
+            playNext()
+            return
+        }
         queue = updated
         queueIndex = updated.firstIndex { $0.id == currentVideo?.id } ?? -1
         showToast(playNext ? "Playing next" : "Added to queue")
@@ -471,7 +503,7 @@ final class GlowPlayerManager: ObservableObject {
         radioTask = nil
         waitingForRadio = false
         crossfade.cancel()
-        radioNext = nil
+        resetStation()
         showToast("Cleared upcoming queue")
     }
 
@@ -491,7 +523,9 @@ final class GlowPlayerManager: ObservableObject {
         auxiliaryTask = nil
         waitingForRadio = false
         radioAttempted = false
-        radioNext = nil
+        tuningStation = false
+        let explicitIDs = Set(queue.map(\.id))
+        radioSuggestions.removeAll { explicitIDs.contains($0.id) }
         let token = UUID()
         currentLoadToken = token
         streamRetryCount = 0
@@ -1612,24 +1646,44 @@ final class GlowPlayerManager: ObservableObject {
         }
     }
 
-    private func extendMusicQueue() {
-        guard infiniteMusic, radioTask == nil, repeatMode == .off, !shuffleEnabled,
+    private func extendMusicQueue(tuning: StationFilter? = nil) {
+        guard infiniteMusic, radioTask == nil, (radioNext == nil || tuning != nil), repeatMode == .off, !shuffleEnabled,
               let seed = currentVideo, seed.isMusic, !seed.isLive,
               queueIndex == queue.count - 1, queue.last?.id == seed.id else { return }
         let token = currentLoadToken
         let excluded = Set(queue.map(\.id))
+        let filter = tuning ?? stationFilter
+        tuningStation = tuning != nil
         radioTask = Task { [weak self] in
-            let candidates = await InnerTubeService.shared.songRadio(seed: seed, excluding: excluded)
+            var activeFilter = filter
+            var response = await InnerTubeService.shared.songRadio(seed: seed, excluding: excluded, filter: filter)
+            if response.songs.isEmpty, tuning == nil, filter != nil, !Task.isCancelled {
+                activeFilter = nil
+                response = await InnerTubeService.shared.songRadio(seed: seed, excluding: excluded)
+            }
             guard let self, !Task.isCancelled, token == self.currentLoadToken else { return }
             self.radioTask = nil
+            self.tuningStation = false
             guard self.infiniteMusic, self.repeatMode == .off, !self.shuffleEnabled,
                   self.queue.last?.id == seed.id, self.queueIndex == self.queue.count - 1 else { return }
-            var song = MusicTaste(store: LocalStore.shared).rank(candidates, limit: 1, seedArtist: seed.channelName).first
-            song?.isMusic = true
-            self.radioNext = song
+            let taste = MusicTaste(store: LocalStore.shared)
+            let title = seed.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let fresh = response.songs.filter { candidate in
+                !candidate.isLive && !candidate.isShort && !excluded.contains(candidate.id) &&
+                candidate.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != title
+            }
+            let ranked = taste.continuationTracks(fresh, after: seed)
+            if ranked.isEmpty && tuning != nil {
+                self.showToast("No tracks found. Keeping your current mix.")
+                return
+            }
+            if !response.filters.isEmpty || activeFilter == nil { self.stationFilters = response.filters }
+            self.stationFilter = tuning ?? response.filters.first(where: \.selected) ?? activeFilter
+            self.radioSuggestions = Array(ranked.prefix(5))
+            self.crossfade.cancelIfTargetDiffers(from: self.nextForCrossfade?.id)
             if self.waitingForRadio {
                 self.waitingForRadio = false
-                if song == nil {
+                if self.radioNext == nil {
                     self.isPlaying = false
                     self.showToast("No more songs available")
                 } else {
@@ -1639,7 +1693,25 @@ final class GlowPlayerManager: ObservableObject {
         }
     }
 
-    private var radioNext: VideoItem?
+    private var radioNext: VideoItem? { radioSuggestions.first }
+
+    private func resetStation() {
+        radioTask?.cancel()
+        radioTask = nil
+        radioSuggestions = []
+        stationFilters = []
+        stationFilter = nil
+        tuningStation = false
+        waitingForRadio = false
+        radioAttempted = false
+    }
+
+    func tuneStation(_ filter: StationFilter) {
+        guard !tuningStation, filter.id != stationFilter?.id, radioTask == nil,
+              queueIndex == queue.count - 1, infiniteMusic, repeatMode == .off, !shuffleEnabled else { return }
+        extendMusicQueue(tuning: filter)
+    }
+
     private var radioAttempted = false
     private var waitingForRadio = false
 
@@ -1665,8 +1737,10 @@ final class GlowPlayerManager: ObservableObject {
             playQueuedVideo(at: 0)
         } else if currentVideo?.isMusic == true {
             if infiniteMusic, let song = radioNext {
-                radioNext = nil
-                playVideo(song, openPlayer: false)
+                radioSuggestions.removeFirst()
+                queue.append(song)
+                queueIndex = queue.count - 1
+                playQueuedVideo(at: queueIndex)
             } else if infiniteMusic {
                 extendMusicQueue()
                 waitingForRadio = radioTask != nil
@@ -1692,6 +1766,7 @@ final class GlowPlayerManager: ObservableObject {
     }
 
     func stop() {
+        resetStation()
         loadTask?.cancel()
         loadTask = nil
         auxiliaryTask?.cancel()
@@ -1877,7 +1952,8 @@ final class GlowPlayerManager: ObservableObject {
                     return
                 }
                 if self.isPlaying, self.currentVideo?.isMusic == true, !self.isLoading, !self.isLiveStream,
-                   self.duration > 0, self.duration - secs <= 30, !self.radioAttempted {
+                   self.queueIndex == self.queue.count - 1,
+                   (secs >= 3 || (self.duration > 0 && self.duration - secs <= 30)), !self.radioAttempted {
                     self.extendMusicQueue()
                     self.radioAttempted = self.radioTask != nil
                 }

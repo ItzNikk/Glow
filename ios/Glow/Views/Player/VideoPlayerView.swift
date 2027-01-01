@@ -204,7 +204,6 @@ struct VideoPlayerView: View {
                 scheduleAutoHide()
                 Task { await player.loadCommentsIfNeeded() }
             }
-            .screenGlow(active: isGeneratingChapters)
             .onDisappear {
                 hideControlsTask?.cancel()
                 seekFeedbackTask?.cancel()
@@ -1819,7 +1818,6 @@ private struct VideoSummarySheet: View {
             .background(Color(.secondarySystemBackground))
         }
         .background(Color(.systemBackground))
-        .screenGlow(active: isLoading || isAsking || isCreatingChapters)
         .task(id: video.id) {
             result = nil
             messages = []

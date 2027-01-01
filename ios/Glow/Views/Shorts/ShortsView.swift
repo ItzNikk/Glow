@@ -56,6 +56,7 @@ final class ShortsFeedController: ObservableObject {
             guard let self,
                   let endedItem = notification.object as? AVPlayerItem,
                   endedItem === self.player.currentItem else { return }
+            self.recordShortOutcome(looped: true)
             self.player.seek(to: .zero)
             self.player.play()
         }
@@ -267,7 +268,19 @@ final class ShortsFeedController: ObservableObject {
         }
     }
 
+    private func recordShortOutcome(looped: Bool = false) {
+        guard isVideoReady, let item = player.currentItem,
+              let short = shorts.first(where: { $0.id == activeID }) else { return }
+        let seconds = item.currentTime().seconds
+        let length = item.duration.seconds
+        guard seconds.isFinite, length.isFinite, length > 0 else { return }
+        let ratio = seconds / length
+        let reward: Double = looped ? 1.2 : ratio >= 0.8 ? 0.8 : seconds < 2 && ratio < 0.25 ? -0.6 : 0
+        if reward != 0 { GlowNeuroEngine.shared.learnShort(short, reward: reward) }
+    }
+
     func selectShort(id: String, mainPlayer: GlowPlayerManager, store: LocalStore, neuro: GlowNeuroEngine) {
+        if activeID != id { recordShortOutcome() }
         activeShortID = id
         guard let match = shorts.first(where: { $0.id == id }) else { return }
         pauseMainPlayer(mainPlayer)
@@ -301,7 +314,7 @@ final class ShortsFeedController: ObservableObject {
     func activateShort(_ short: VideoItem, retry: Bool = false) {
         if activeID == short.id && (isVideoLoading || (player.currentItem != nil && playbackErrorMessage == nil)) {
             if !isVideoLoading {
-                player.isMuted = isMuted
+                player.isMuted = !isVideoReady || isMuted
                 player.play()
                 isPlaying = true
             }
@@ -457,6 +470,7 @@ final class ShortsFeedController: ObservableObject {
                 guard self.player.currentItem === observed else { return }
                 if observed.status == .readyToPlay {
                     self.playbackErrorMessage = nil
+                    if !self.isVideoReady { self.isVideoLoading = true }
                     // The layer's readyForDisplay callback is the first-frame signal.
                     // Prefer creator's Original audio track over auto-dubbed/translated tracks on HLS Shorts.
                     if option.isHLS,
@@ -473,8 +487,8 @@ final class ShortsFeedController: ObservableObject {
             }
         }
 
+        player.isMuted = true
         player.replaceCurrentItem(with: item)
-        player.isMuted = isMuted
         player.play()
         videoCheckTask = Task { [weak self, weak item] in
             do { try await Task.sleep(for: .seconds(7)) } catch { return }
@@ -485,8 +499,10 @@ final class ShortsFeedController: ObservableObject {
     }
 
     func markVideoReady() {
+        guard player.currentItem?.status == .readyToPlay else { return }
         if !isVideoReady {
             isVideoReady = true
+            player.isMuted = isMuted
             if let activeID { prefetchUpcomingShorts(after: activeID) }
             isVideoLoading = false
             streamDebugInfo = nil
@@ -535,7 +551,7 @@ final class ShortsFeedController: ObservableObject {
 
     func toggleMute() {
         isMuted.toggle()
-        player.isMuted = isMuted
+        player.isMuted = !isVideoReady || isMuted
     }
 
     func pause() {
@@ -549,6 +565,7 @@ final class ShortsFeedController: ObservableObject {
         guard isTabActive || activeID != nil || player.currentItem != nil || isPlaying || isVideoLoading || isVideoReady || isImmersiveFullscreen else {
             return
         }
+        recordShortOutcome()
         isTabActive = false
         feedTask?.cancel()
         isFeedLoading = false
@@ -567,7 +584,7 @@ final class ShortsFeedController: ObservableObject {
 
     func resumeIfReady() {
         guard player.currentItem != nil, playbackErrorMessage == nil else { return }
-        player.isMuted = isMuted
+        player.isMuted = !isVideoReady || isMuted
         player.play()
         isPlaying = true
     }
@@ -697,18 +714,6 @@ struct ShortsView: View {
                         }
                         return 1.0
                     }()
-                    let maskWidth: CGFloat = {
-                        if let source = validSource {
-                            return source.width + (pageSize.width - source.width) * openT
-                        }
-                        return pageSize.width
-                    }()
-                    let maskHeight: CGFloat = {
-                        if let source = validSource {
-                            return source.height + (pageSize.height - source.height) * openT
-                        }
-                        return pageSize.height
-                    }()
                     let openOffsetX: CGFloat = {
                         if let source = validSource {
                             return (source.midX - containerGlobal.midX) * (1.0 - openT)
@@ -758,13 +763,7 @@ struct ShortsView: View {
                             topInset: topInset,
                             bottomInset: bottomInset
                         )
-                        .mask(
-                            RoundedRectangle(cornerRadius: finalCornerRadius / max(0.25, uniformOpenScale), style: .continuous)
-                                .frame(
-                                    width: max(1, maskWidth / max(0.25, uniformOpenScale)),
-                                    height: max(1, maskHeight / max(0.25, uniformOpenScale))
-                                )
-                        )
+                        .clipShape(RoundedRectangle(cornerRadius: finalCornerRadius, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: finalCornerRadius, style: .continuous)
                                 .stroke(Color.white.opacity(isBackGestureActive ? 0.22 : 0.0), lineWidth: 1)
@@ -1407,6 +1406,7 @@ private struct ShortCardView: View {
                                 let subscribed = store.isSubscribed(short.channelId)
                                 Button {
                                     GlowHaptics.light(enabled: store.settings.hapticsEnabled)
+                                    if !subscribed { neuro.learnShort(short, reward: 2.5) }
                                     store.toggleSubscription(
                                         ChannelInfo(
                                             id: short.channelId,
@@ -1724,11 +1724,7 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
                 togglePiPTrigger = false
             }
         }
-        if !isVideoReady && uiView.playerLayer.isReadyForDisplay {
-            DispatchQueue.main.async {
-                if uiView.playerLayer.isReadyForDisplay { uiView.onReadyForDisplay() }
-            }
-        }
+        if !isVideoReady { uiView.reportFrameIfReady() }
     }
 
     static func dismantleUIView(_ uiView: PlayerLayerUIView, coordinator: ()) {
@@ -1739,7 +1735,8 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
     }
 
     final class PlayerLayerUIView: UIView, AVPictureInPictureControllerDelegate {
-        let playerLayer: AVPlayerLayer
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
         var onReadyForDisplay: () -> Void
         var onPiPStateChange: (Bool) -> Void
         var onRestoreFromPiP: () -> Void
@@ -1756,7 +1753,6 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
             onPiPStateChange: @escaping (Bool) -> Void,
             onRestoreFromPiP: @escaping () -> Void
         ) {
-            self.playerLayer = AVPlayerLayer(player: player)
             self.autoPiPEnabled = autoPiPEnabled
             self.onReadyForDisplay = onReadyForDisplay
             self.onPiPStateChange = onPiPStateChange
@@ -1766,7 +1762,7 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
             clipsToBounds = true
             isUserInteractionEnabled = false
             playerLayer.videoGravity = .resizeAspectFill
-            layer.addSublayer(playerLayer)
+            playerLayer.player = player
 
             if AVPictureInPictureController.isPictureInPictureSupported() {
                 let source = AVPictureInPictureController.ContentSource(playerLayer: playerLayer)
@@ -1793,26 +1789,33 @@ private struct ShortsAVPlayerLayerView: UIViewRepresentable {
                 pip.startPictureInPicture()
             }
 
-            readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new, .initial]) { [weak self] layer, _ in
-                if layer.isReadyForDisplay {
-                    DispatchQueue.main.async {
-                        guard let self, self.playerLayer.isReadyForDisplay else { return }
-                        self.onReadyForDisplay()
-                    }
-                }
+            readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new, .initial]) { [weak self] _, _ in
+                DispatchQueue.main.async { self?.reportFrameIfReady() }
             }
         }
 
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
+        func reportFrameIfReady() {
+            guard playerLayer.isReadyForDisplay, let item = playerLayer.player?.currentItem else { return }
+            DispatchQueue.main.async { [weak self, weak item] in
+                guard let self, let item, self.playerLayer.player?.currentItem === item,
+                      self.playerLayer.isReadyForDisplay, item.status == .readyToPlay,
+                      self.window != nil, !self.bounds.isEmpty else { return }
+                self.onReadyForDisplay()
+            }
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { reportFrameIfReady() }
         }
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            playerLayer.frame = bounds
-            CATransaction.commit()
+            reportFrameIfReady()
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
         }
 
         func setAutoPiPEnabled(_ enabled: Bool) {
